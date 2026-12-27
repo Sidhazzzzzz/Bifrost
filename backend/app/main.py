@@ -1,0 +1,121 @@
+import asyncio
+import logging
+import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+import redis.asyncio as redis
+import structlog
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+from app.config import Settings
+
+HEALTH_CHECK_TIMEOUT_SECONDS = 2.0
+
+
+def configure_logging(log_level: str) -> None:
+    level = getattr(logging, log_level.upper(), logging.INFO)
+    logging.basicConfig(format="%(message)s", stream=sys.stdout, level=level, force=True)
+    structlog.configure(
+        processors=[
+            structlog.contextvars.merge_contextvars,
+            structlog.stdlib.add_log_level,
+            structlog.processors.TimeStamper(fmt="iso", utc=True),
+            structlog.processors.StackInfoRenderer(),
+            structlog.processors.format_exc_info,
+            structlog.processors.JSONRenderer(),
+        ],
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        wrapper_class=structlog.make_filtering_bound_logger(level),
+        cache_logger_on_first_use=True,
+    )
+
+
+async def _check_redis(client: redis.Redis | None, logger: structlog.stdlib.BoundLogger) -> str:
+    if client is None:
+        return "error"
+    try:
+        pong = await asyncio.wait_for(client.ping(), timeout=HEALTH_CHECK_TIMEOUT_SECONDS)
+        return "ok" if pong else "error"
+    except Exception as exc:
+        logger.warning("readiness_check_failed", component="redis", error=str(exc))
+        return "error"
+
+
+async def _check_db(engine: AsyncEngine | None, logger: structlog.stdlib.BoundLogger) -> str:
+    if engine is None:
+        return "error"
+    try:
+
+        async def _ping() -> None:
+            async with engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+
+        await asyncio.wait_for(_ping(), timeout=HEALTH_CHECK_TIMEOUT_SECONDS)
+        return "ok"
+    except Exception as exc:
+        logger.warning("readiness_check_failed", component="db", error=str(exc))
+        return "error"
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    cfg = settings or Settings()
+    configure_logging(cfg.LOG_LEVEL)
+    logger = structlog.get_logger("bifrost")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        app.state.redis = redis.from_url(
+            cfg.REDIS_URL,
+            socket_connect_timeout=HEALTH_CHECK_TIMEOUT_SECONDS,
+            socket_timeout=HEALTH_CHECK_TIMEOUT_SECONDS,
+            decode_responses=True,
+        )
+        app.state.db_engine = create_async_engine(cfg.DATABASE_URL, pool_pre_ping=True)
+        logger.info("startup", env=cfg.ENV, sandbox_mode=cfg.SANDBOX_MODE)
+        try:
+            yield
+        finally:
+            await app.state.redis.aclose()
+            await app.state.db_engine.dispose()
+            logger.info("shutdown", env=cfg.ENV)
+
+    app = FastAPI(title="Bifrost v2", version="2.0.0", lifespan=lifespan)
+    app.state.settings = cfg
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.CORS_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/health/live")
+    async def health_live() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/health/ready")
+    async def health_ready(request: Request) -> JSONResponse:
+        redis_status, db_status = await asyncio.gather(
+            _check_redis(getattr(request.app.state, "redis", None), logger),
+            _check_db(getattr(request.app.state, "db_engine", None), logger),
+        )
+        if redis_status == "ok" and db_status == "ok":
+            return JSONResponse(
+                status_code=200,
+                content={"status": "ready", "redis": "ok", "db": "ok"},
+            )
+        return JSONResponse(
+            status_code=503,
+            content={"status": "degraded", "redis": redis_status, "db": db_status},
+        )
+
+    return app
+
+
+app = create_app()

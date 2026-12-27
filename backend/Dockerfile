@@ -1,0 +1,41 @@
+FROM python:3.12-slim AS builder
+
+ARG INSTALL_DEV=false
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /build
+
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+COPY pyproject.toml ./
+# Install dependencies in a cached layer before copying application source.
+RUN mkdir -p app && touch app/__init__.py && \
+    pip install --upgrade pip && \
+    if [ "$INSTALL_DEV" = "true" ]; then pip install ".[dev]"; else pip install .; fi && \
+    pip uninstall --yes bifrost-backend && \
+    rm -rf app
+
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH"
+
+RUN groupadd --gid 10001 bifrost && \
+    useradd --uid 10001 --gid bifrost --create-home --shell /usr/sbin/nologin bifrost
+
+WORKDIR /app
+
+COPY --from=builder /opt/venv /opt/venv
+COPY --chown=bifrost:bifrost pyproject.toml ./
+COPY --chown=bifrost:bifrost app ./app
+
+USER bifrost
+
+EXPOSE 8000
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

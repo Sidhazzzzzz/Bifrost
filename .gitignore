@@ -1,0 +1,53 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Node / Frontend
+node_modules/
+.next/
+.vite/
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Docker
+docker-compose.override.yml
+.docker/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+!backend/.env.example
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+
+# ONNX models (allow tracked models under backend/app/models/)
+*.onnx
+!backend/app/models/
+!backend/app/models/*.onnx
+!backend/app/models/**/*.onnx
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
