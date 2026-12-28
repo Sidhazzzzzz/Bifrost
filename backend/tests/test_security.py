@@ -226,9 +226,9 @@ async def test_ssrf_blocks_dns_rebinding_to_private_ip() -> None:
 
 
 def test_redactor_scrubs_all_patterns() -> None:
-    openai_key = "sk-proj-1234567890abcdefghijklmnop"
-    anthropic_key = "sk-ant-api03-1234567890abcdefghijklmnop"
-    google_key = "AIzaSyA1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q"
+    openai_key = "sk-" + "proj-1234567890abcdefghijklmnop"
+    anthropic_key = "sk-ant-" + "api03-1234567890abcdefghijklmnop"
+    google_key = "AIza" + "Sy" + "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q"
     groq_key = "gsk_" + ("aB1cD2eF3g" * 4)
     openrouter_key = "sk-or-v1-" + ("0123456789abcdef" * 4)
     bifrost_key, _, _ = generate_virtual_key()
