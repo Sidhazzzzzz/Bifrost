@@ -155,6 +155,18 @@ class CircuitBreakerRegistry:
             self._breakers[provider] = breaker
         return breaker
 
+    def snapshot(self) -> dict[str, dict[str, Any]]:
+        return {
+            provider: {
+                "state": breaker.state.value,
+                "consecutive_failures": breaker.consecutive_failures,
+                "seconds_until_retry": (
+                    0 if breaker.state == CircuitState.CLOSED else breaker.seconds_until_retry()
+                ),
+            }
+            for provider, breaker in self._breakers.items()
+        }
+
     async def acquire_target(
         self,
         provider: str,

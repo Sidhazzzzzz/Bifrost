@@ -20,6 +20,8 @@ from app.pipeline.embedder import EmbeddingEngine
 from app.pipeline.guard import BodySizeLimitMiddleware
 from app.pipeline.router import ComplexityRouter
 from app.pipeline.upstream import CircuitBreakerRegistry, create_http_client
+from app.routes.analytics import router as analytics_router
+from app.routes.control import router as control_router
 from app.routes.proxy import BIFROST_EXPOSED_HEADERS
 from app.routes.proxy import router as proxy_router
 
@@ -143,6 +145,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     app.include_router(proxy_router)
+    app.include_router(analytics_router)
+    app.include_router(control_router)
 
     @app.get("/health/live")
     async def health_live() -> dict[str, str]:

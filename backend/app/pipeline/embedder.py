@@ -110,6 +110,10 @@ class EmbeddingEngine:
         self._use_test_fallback = use_test_fallback
         self.dim = EMBEDDING_DIM
 
+    @property
+    def mode(self) -> str:
+        return "test_fallback" if self._use_test_fallback else "fastembed"
+
     @classmethod
     async def create(
         cls,

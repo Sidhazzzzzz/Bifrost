@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 
 import redis.asyncio as redis
 import structlog
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -218,6 +218,37 @@ async def authenticate_api_key(
         daily_budget_usd=api_key.daily_budget_usd,
         is_sandbox=False,
     )
+
+
+async def resolve_control_plane_tenant(
+    request: Request,
+    authorization: str | None,
+    session: AsyncSession,
+) -> str:
+    """Resolve tenant scope for /api/* control-plane and analytics endpoints."""
+    cfg = request.app.state.settings
+    admin_key = (getattr(cfg, "ADMIN_API_KEY", "") or "").strip()
+
+    if admin_key and authorization and authorization.strip():
+        parts = authorization.strip().split(" ", 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            token = parts[1].strip()
+            if secrets.compare_digest(token, admin_key):
+                requested_tenant = (request.headers.get("X-Tenant-Id") or "").strip()
+                return requested_tenant or SANDBOX_TENANT_ID
+
+    if authorization and authorization.strip():
+        auth = await authenticate_api_key(
+            authorization,
+            session=session,
+            sandbox_mode=cfg.SANDBOX_MODE,
+        )
+        return auth.tenant_id
+
+    if cfg.SANDBOX_MODE:
+        return SANDBOX_TENANT_ID
+
+    raise HTTPException(status_code=401, detail="Missing API key")
 
 
 async def check_rate_limit(

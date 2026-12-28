@@ -249,6 +249,15 @@ class SemanticCache:
         self._hydrated_tenants: set[str] = set()
         self._hydrate_locks: dict[str, asyncio.Lock] = {}
 
+    def get_stats(self) -> dict[str, int]:
+        return {
+            "entries_in_memory": len(self._global_lru),
+            "tenants_in_memory": len(self._l2),
+            "max_global_entries": self._max_global_entries,
+            "max_entries_per_tenant": self._max_entries,
+            "ttl_seconds": self._ttl_seconds,
+        }
+
     def set_clients(
         self,
         *,

@@ -1,0 +1,331 @@
+import os
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from httpx import ASGITransport
+
+from app.config import Settings
+from app.db.models import ApiKey, Tenant, generate_virtual_key
+from app.main import create_app
+from app.pipeline.cache import SemanticCache
+from app.pipeline.embedder import EmbeddingEngine
+from app.pipeline.router import decide_route
+
+
+class _FakeRedis:
+    def __init__(self) -> None:
+        self.kv: dict[str, str] = {}
+        self.zsets: dict[str, dict[str, float]] = {}
+
+    async def ping(self) -> bool:
+        return True
+
+    async def get(self, key: str) -> str | None:
+        return self.kv.get(key)
+
+    async def mget(self, keys: list[str]) -> list[str | None]:
+        return [self.kv.get(k) for k in keys]
+
+    async def set(self, key: str, value: str, ex: int | None = None) -> bool:
+        self.kv[key] = value
+        return True
+
+    async def zadd(self, key: str, mapping: dict[str, float]) -> int:
+        bucket = self.zsets.setdefault(key, {})
+        bucket.update(mapping)
+        return len(mapping)
+
+    async def zremrangebyrank(self, key: str, start: int, end: int) -> int:
+        return 0
+
+    async def zrevrange(self, key: str, start: int, end: int) -> list[str]:
+        bucket = self.zsets.get(key, {})
+        ordered = sorted(bucket.items(), key=lambda kv: kv[1], reverse=True)
+        return [k for k, _ in ordered[start : end + 1]]
+
+    async def expire(self, key: str, seconds: int) -> bool:
+        return True
+
+    async def eval(self, *args: Any, **kwargs: Any) -> int:
+        return 1
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _StubRouter:
+    def __init__(self, score: float = 0.1) -> None:
+        self.score = score
+        self.is_loaded = True
+
+    def needs_embedding(
+        self,
+        *,
+        model_requested: str,
+        tools: Any = None,
+        route_mode: str | None = None,
+    ) -> bool:
+        return not tools and (route_mode or "").lower() != "pinned"
+
+    async def route(
+        self,
+        embedding_vec: Any,
+        messages: Any,
+        *,
+        model_requested: str,
+        profile: str | None = "balanced",
+        tools: Any = None,
+        route_mode: str | None = None,
+        token_count: int | None = None,
+    ) -> Any:
+        return decide_route(
+            model_requested=model_requested,
+            profile=profile,
+            complexity_score=self.score,
+            tools=tools,
+            route_mode=route_mode,
+        )
+
+
+@pytest.fixture
+async def cp_app(tmp_path: Path) -> AsyncIterator[Any]:
+    os.environ["BIFROST_TEST_EMBEDDER"] = "1"
+    cfg = Settings(
+        ENV="test",
+        DATABASE_URL=f"sqlite+aiosqlite:///{tmp_path / 'cp_test.db'}",
+        REDIS_URL="redis://localhost:6379/0",
+        SANDBOX_MODE=True,
+        ADMIN_API_KEY="adm_secret_test_key",
+    )
+    app = create_app(cfg)
+    async with app.router.lifespan_context(app):
+        fake_redis = _FakeRedis()
+        app.state.redis = fake_redis
+        app.state.embedder = await EmbeddingEngine.create(use_test_fallback=True)
+        app.state.cache = SemanticCache(redis_client=fake_redis, embedder=app.state.embedder)
+        app.state.router = _StubRouter(score=0.1)
+        app.state.sandbox_stream_delay_s = 0.0
+        yield app
+
+
+@pytest.mark.asyncio
+async def test_overview_timeseries_and_trace_inspector(cp_app: Any) -> None:
+    transport = ASGITransport(app=cp_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1) Cache miss + fast route + verbose prompt for compression.
+        verbose = (
+            "Hello there, please can you kindly basically actually help explain simply "
+            "what photosynthesis is in plants and why chlorophyll appears green?"
+        )
+        r1 = await client.post(
+            "/v1/chat/completions",
+            json={"model": "gpt-4o", "messages": [{"role": "user", "content": verbose}]},
+            headers={"X-Bifrost-Profile": "balanced"},
+        )
+        assert r1.status_code == 200
+        assert r1.headers["X-Bifrost-Model-Served"] == "gpt-4o-mini"
+
+        # 2) Exact L1 cache hit.
+        r2 = await client.post(
+            "/v1/chat/completions",
+            json={"model": "gpt-4o", "messages": [{"role": "user", "content": verbose}]},
+            headers={"X-Bifrost-Profile": "balanced"},
+        )
+        assert r2.status_code == 200
+        assert r2.headers["X-Bifrost-Cache"] == "L1_EXACT"
+
+        # 3) Complex frontier route (high complexity score).
+        cp_app.state.router.score = 0.92
+        r3 = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": "Prove Dijkstra correctness."}],
+            },
+            headers={"X-Bifrost-Profile": "quality", "X-Bifrost-Cache-Bypass": "true"},
+        )
+        assert r3.status_code == 200
+        assert r3.headers["X-Bifrost-Model-Served"] == "gpt-4o"
+
+        overview = (await client.get("/api/metrics/overview?days=7")).json()
+        assert overview["total_requests"] == 3
+        assert overview["cache_hits_l1"] == 1
+        assert overview["cache_hits_l2"] == 0
+        assert overview["cache_hit_rate"] == pytest.approx(1 / 3, abs=1e-3)
+        assert overview["tokens_saved"] > 0
+        assert overview["cost_saved_usd"] > 0.0
+        assert overview["routing_breakdown"]["fast"] == 1
+        assert overview["routing_breakdown"]["frontier"] == 1
+        assert overview["routing_breakdown"]["cached"] == 1
+
+        ts = (await client.get("/api/metrics/timeseries?days=14")).json()
+        assert len(ts["series"]) == 14
+        assert sum(pt["requests"] for pt in ts["series"]) == 3
+        assert sum(pt["cache_hits"] for pt in ts["series"]) == 1
+
+        # Pagination + filters.
+        page = (await client.get("/api/requests?limit=2&offset=0")).json()
+        assert page["total"] == 3
+        assert len(page["items"]) == 2
+        assert isinstance(page["items"][0]["stage_timings"], dict)
+        assert isinstance(page["items"][0]["diff_payload"], dict)
+
+        filtered = (await client.get("/api/requests?cache_status=L1_EXACT")).json()
+        assert filtered["total"] == 1
+        assert filtered["items"][0]["trace_id"] == r2.headers["X-Bifrost-Trace-Id"]
+
+        detail = await client.get(f"/api/requests/{r1.headers['X-Bifrost-Trace-Id']}")
+        assert detail.status_code == 200
+        assert detail.json()["model_served"] == "gpt-4o-mini"
+
+
+@pytest.mark.asyncio
+async def test_tenant_isolation_and_admin_header(cp_app: Any) -> None:
+    raw_b, prefix_b, hash_b = generate_virtual_key()
+    async with cp_app.state.session_factory() as session:
+        session.add(Tenant(id="tenant-b", name="Tenant B"))
+        await session.flush()
+        session.add(
+            ApiKey(
+                tenant_id="tenant-b",
+                key_prefix=prefix_b,
+                key_hash=hash_b,
+                rpm_limit=60,
+                daily_budget_usd=5.0,
+            )
+        )
+        await session.commit()
+
+    transport = ASGITransport(app=cp_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Sandbox creates a trace.
+        r_a = await client.post(
+            "/v1/chat/completions",
+            json={"model": "gpt-4o", "messages": [{"role": "user", "content": "Hi A"}]},
+        )
+        trace_a = r_a.headers["X-Bifrost-Trace-Id"]
+
+        # Tenant B cannot read Tenant A/sandbox trace.
+        denied = await client.get(
+            f"/api/requests/{trace_a}",
+            headers={"Authorization": f"Bearer {raw_b}"},
+        )
+        assert denied.status_code == 404
+
+        # Admin key with X-Tenant-Id can inspect both scopes cleanly.
+        adm_b = await client.get(
+            f"/api/requests/{trace_a}",
+            headers={
+                "Authorization": "Bearer adm_secret_test_key",
+                "X-Tenant-Id": "tenant-b",
+            },
+        )
+        assert adm_b.status_code == 404
+
+        adm_sb = await client.get(
+            f"/api/requests/{trace_a}",
+            headers={
+                "Authorization": "Bearer adm_secret_test_key",
+                "X-Tenant-Id": "sandbox",
+            },
+        )
+        assert adm_sb.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_virtual_key_lifecycle_and_system_status(cp_app: Any) -> None:
+    transport = ASGITransport(app=cp_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        bad = await client.post("/api/keys", json={"rpm_limit": 0, "daily_budget_usd": 5.0})
+        assert bad.status_code == 422
+
+        created = await client.post(
+            "/api/keys", json={"rpm_limit": 120, "daily_budget_usd": 25.0}
+        )
+        assert created.status_code == 201
+        body = created.json()
+        raw_key = body["api_key"]
+        key_id = body["id"]
+        assert raw_key.startswith("bf_live_")
+        assert "key_hash" not in body
+
+        # Key authenticates proxy call.
+        proxy_ok = await client.post(
+            "/v1/chat/completions",
+            json={"model": "gpt-4o", "messages": [{"role": "user", "content": "Key check"}]},
+            headers={"Authorization": f"Bearer {raw_key}"},
+        )
+        assert proxy_ok.status_code == 200
+
+        # List never leaks raw key or key_hash.
+        listed = (await client.get("/api/keys")).json()
+        assert len(listed) == 1
+        assert "api_key" not in listed[0]
+        assert "key_hash" not in listed[0]
+        assert listed[0]["id"] == key_id
+        assert listed[0]["revoked_at"] is None
+
+        # Revoke key -> subsequent proxy call fails with 401.
+        revoked = await client.delete(f"/api/keys/{key_id}")
+        assert revoked.status_code == 200
+        assert revoked.json()["revoked_at"] is not None
+
+        proxy_denied = await client.post(
+            "/v1/chat/completions",
+            json={"model": "gpt-4o", "messages": [{"role": "user", "content": "After revoke"}]},
+            headers={"Authorization": f"Bearer {raw_key}"},
+        )
+        assert proxy_denied.status_code == 401
+
+        # Trigger a circuit breaker failure so snapshot contains real provider data.
+        breaker = cp_app.state.circuit_breakers.get("openai")
+        await breaker.record_failure()
+
+        status = (await client.get("/api/system/status")).json()
+        assert status["sandbox_mode"] is True
+        assert status["embedder_mode"] == "test_fallback"
+        assert status["router_ready"] is True
+        assert "cache_entries_in_memory" in status
+        assert status["circuit_breakers"]["openai"]["state"] == "closed"
+        assert status["circuit_breakers"]["openai"]["consecutive_failures"] == 1
+        assert status["circuit_breakers"]["openai"]["seconds_until_retry"] == 0
+
+
+@pytest.mark.asyncio
+async def test_sandbox_false_requires_auth(tmp_path: Path) -> None:
+    os.environ["BIFROST_TEST_EMBEDDER"] = "1"
+    cfg = Settings(
+        ENV="prod",
+        DATABASE_URL=f"sqlite+aiosqlite:///{tmp_path / 'prod_test.db'}",
+        REDIS_URL="redis://localhost:6379/0",
+        SANDBOX_MODE=False,
+        ADMIN_API_KEY="adm_prod_secret",
+    )
+    app = create_app(cfg)
+    async with app.router.lifespan_context(app):
+        app.state.redis = _FakeRedis()
+        app.state.embedder = await EmbeddingEngine.create(use_test_fallback=True)
+        app.state.cache = SemanticCache(
+            redis_client=app.state.redis, embedder=app.state.embedder
+        )
+        transport = ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            for path in (
+                "/api/metrics/overview",
+                "/api/metrics/timeseries",
+                "/api/requests",
+                "/api/keys",
+                "/api/system/status",
+            ):
+                resp = await client.get(path)
+                assert resp.status_code == 401, f"Expected 401 for {path}, got {resp.status_code}"
+
+            # Admin key succeeds.
+            ok = await client.get(
+                "/api/system/status",
+                headers={"Authorization": "Bearer adm_prod_secret"},
+            )
+            assert ok.status_code == 200
