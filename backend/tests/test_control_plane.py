@@ -8,7 +8,7 @@ import pytest
 from httpx import ASGITransport
 
 from app.config import Settings
-from app.db.models import ApiKey, Tenant, generate_virtual_key
+from app.db.models import ApiKey, RequestLog, Tenant, generate_virtual_key
 from app.main import create_app
 from app.pipeline.cache import SemanticCache
 from app.pipeline.embedder import EmbeddingEngine
@@ -329,3 +329,106 @@ async def test_sandbox_false_requires_auth(tmp_path: Path) -> None:
                 headers={"Authorization": "Bearer adm_prod_secret"},
             )
             assert ok.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_workspace_creation_isolation_and_redacted_logs(cp_app: Any) -> None:
+    transport = ASGITransport(app=cp_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        ws_a = await client.post("/api/workspaces", json={"name": "  Alpha Team  "})
+        assert ws_a.status_code == 201
+        a = ws_a.json()
+        assert a["name"] == "Alpha Team"
+        assert a["tenant_id"].startswith("ws_")
+        assert a["api_key"].startswith("bf_live_")
+        assert a["api_key"].startswith(a["key_prefix"])
+
+        ws_b = await client.post("/api/workspaces", json={"name": "Beta Team"})
+        assert ws_b.status_code == 201
+        b = ws_b.json()
+        assert b["tenant_id"] != a["tenant_id"]
+
+        bad_ws = await client.post("/api/workspaces", json={"name": "   "})
+        assert bad_ws.status_code == 422
+
+        hdr_a = {"Authorization": f"Bearer {a['api_key']}"}
+        hdr_b = {"Authorization": f"Bearer {b['api_key']}"}
+
+        # Workspace A sends a prompt containing PII and a secret.
+        secret_email = "private-alice@example.com"
+        secret_key = "sk-proj-999988887777666655554444"
+        r_a = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-4o",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": f"Contact {secret_email} with key {secret_key} please.",
+                    }
+                ],
+            },
+            headers=hdr_a,
+        )
+        assert r_a.status_code == 200
+        trace_a = r_a.headers["X-Bifrost-Trace-Id"]
+
+        # Workspace A sees its own data.
+        assert (await client.get("/api/metrics/overview", headers=hdr_a)).json()[
+            "total_requests"
+        ] == 1
+        assert (await client.get(f"/api/requests/{trace_a}", headers=hdr_a)).status_code == 200
+        keys_a = (await client.get("/api/keys", headers=hdr_a)).json()
+        assert len(keys_a) == 1
+        assert "api_key" not in keys_a[0]
+        assert "key_hash" not in keys_a[0]
+
+        # Sandbox and Workspace B are 100% isolated from Workspace A.
+        assert (await client.get("/api/metrics/overview")).json()["total_requests"] == 0
+        assert (await client.get(f"/api/requests/{trace_a}")).status_code == 404
+        assert (await client.get("/api/metrics/overview", headers=hdr_b)).json()[
+            "total_requests"
+        ] == 0
+        assert (await client.get("/api/requests", headers=hdr_b)).json()["total"] == 0
+        assert (await client.get(f"/api/requests/{trace_a}", headers=hdr_b)).status_code == 404
+        assert (
+            await client.delete(f"/api/keys/{keys_a[0]['id']}", headers=hdr_b)
+        ).status_code == 404
+
+        # Admin key can still audit Workspace A.
+        adm_a = await client.get(
+            f"/api/requests/{trace_a}",
+            headers={"Authorization": "Bearer adm_secret_test_key", "X-Tenant-Id": a["tenant_id"]},
+        )
+        assert adm_a.status_code == 200
+
+        # RequestLog diff payload contains ONLY redacted text, never raw PII or secrets.
+        async with cp_app.state.session_factory() as session:
+            log = await session.get(RequestLog, trace_a)
+            assert log is not None
+            raw_json = log.diff_payload_json or ""
+            assert secret_email not in raw_json
+            assert secret_key not in raw_json
+
+
+@pytest.mark.asyncio
+async def test_workspace_creation_ip_rate_limited(cp_app: Any) -> None:
+    calls = 0
+
+    async def _rate_limited_eval(*args: Any, **kwargs: Any) -> list[int]:
+        nonlocal calls
+        calls += 1
+        if calls > 5:
+            return [0, 5, 42]
+        return [1, calls, 0]
+
+    cp_app.state.redis.eval = _rate_limited_eval
+
+    transport = ASGITransport(app=cp_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        for i in range(5):
+            r = await client.post("/api/workspaces", json={"name": f"WS {i}"})
+            assert r.status_code == 201
+        blocked = await client.post("/api/workspaces", json={"name": "WS 6"})
+        assert blocked.status_code == 429
+        assert blocked.headers["Retry-After"] == "42"

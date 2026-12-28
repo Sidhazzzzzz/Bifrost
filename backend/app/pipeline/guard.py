@@ -251,14 +251,15 @@ async def resolve_control_plane_tenant(
     raise HTTPException(status_code=401, detail="Missing API key")
 
 
-async def check_rate_limit(
+async def _enforce_sliding_window(
     redis_client: redis.Redis | None,
-    auth: AuthContext,
     *,
-    window_seconds: int = DEFAULT_RPM_WINDOW_SECONDS,
+    scope: str,
+    limit: int,
+    window_seconds: int,
+    detail: str,
 ) -> None:
-    """Enforce atomic Redis sliding-window RPM limit; fail open if Redis is unavailable."""
-    scope = f"key:{auth.key_id}" if auth.key_id else f"tenant:{auth.tenant_id}"
+    """Atomic Redis sliding-window limiter; fail open if Redis is unavailable."""
     if redis_client is None:
         logger.warning("rate_limit_fail_open", scope=scope, reason="redis_unconfigured")
         return
@@ -275,7 +276,7 @@ async def check_rate_limit(
             rate_key,
             now_ms,
             window_ms,
-            auth.rpm_limit,
+            limit,
             member,
         )
         allowed = int(res[0])
@@ -287,9 +288,45 @@ async def check_rate_limit(
     if allowed == 0:
         raise HTTPException(
             status_code=429,
-            detail="Rate limit exceeded",
+            detail=detail,
             headers={"Retry-After": str(max(1, retry_after))},
         )
+
+
+async def check_rate_limit(
+    redis_client: redis.Redis | None,
+    auth: AuthContext,
+    *,
+    window_seconds: int = DEFAULT_RPM_WINDOW_SECONDS,
+) -> None:
+    """Enforce atomic Redis sliding-window RPM limit; fail open if Redis is unavailable."""
+    scope = f"key:{auth.key_id}" if auth.key_id else f"tenant:{auth.tenant_id}"
+    await _enforce_sliding_window(
+        redis_client,
+        scope=scope,
+        limit=auth.rpm_limit,
+        window_seconds=window_seconds,
+        detail="Rate limit exceeded",
+    )
+
+
+async def check_ip_rate_limit(
+    redis_client: redis.Redis | None,
+    client_ip: str,
+    *,
+    bucket: str,
+    limit: int,
+    window_seconds: int = DEFAULT_RPM_WINDOW_SECONDS,
+) -> None:
+    """Enforce atomic Redis sliding-window limit scoped to a client IP and route bucket."""
+    safe_ip = (client_ip or "unknown").strip() or "unknown"
+    await _enforce_sliding_window(
+        redis_client,
+        scope=f"ip:{bucket}:{safe_ip}",
+        limit=limit,
+        window_seconds=window_seconds,
+        detail="Too many requests. Please wait before trying again.",
+    )
 
 
 async def check_daily_budget(

@@ -1,0 +1,118 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-canvas: #fafafa;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f4f4f5;
+  --border-hairline: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --text-primary: #09090b;
+  --text-muted: #52525b;
+  --text-faint: #71717a;
+  --action-bg: #09090b;
+  --action-fg: #fafafa;
+  --action-hover: #27272a;
+  --semantic-positive: #059669;
+  --semantic-positive-soft: rgba(5, 150, 105, 0.1);
+  --semantic-warning: #d97706;
+  --semantic-danger: #e11d48;
+  --scroll-track: #fafafa;
+  --scroll-thumb: #d4d4d8;
+  --scroll-thumb-hover: #a1a1aa;
+}
+
+.dark {
+  --bg-canvas: #09090b;
+  --bg-surface: #111113;
+  --bg-subtle: #18181b;
+  --border-hairline: #27272a;
+  --border-strong: #3f3f46;
+  --text-primary: #fafafa;
+  --text-muted: #a1a1aa;
+  --text-faint: #71717a;
+  --action-bg: #fafafa;
+  --action-fg: #09090b;
+  --action-hover: #e4e4e7;
+  --semantic-positive: #10b981;
+  --semantic-positive-soft: rgba(16, 185, 129, 0.12);
+  --semantic-warning: #f59e0b;
+  --semantic-danger: #f43f5e;
+  --scroll-track: #09090b;
+  --scroll-thumb: #27272a;
+  --scroll-thumb-hover: #3f3f46;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    overflow-x: clip;
+  }
+
+  * {
+    border-color: var(--border-hairline);
+  }
+}
+
+.metric-num {
+  @apply font-mono tabular-nums tracking-tight;
+}
+
+.surface-panel {
+  @apply border border-hairline bg-surface;
+}
+
+.input-field {
+  @apply rounded-md border border-hairline bg-canvas px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-faint outline-none transition-colors focus:border-hairline-strong;
+}
+
+.btn-primary {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-md bg-action px-3 py-1.5 text-xs font-medium text-action-ink shadow-sm transition-all duration-150 hover:bg-action-hover hover:shadow disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none;
+}
+
+.btn-secondary {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-hairline bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-muted transition-colors duration-150 hover:border-hairline-strong hover:bg-subtle hover:text-ink disabled:cursor-not-allowed disabled:opacity-40;
+}
+
+.kbd-cap {
+  @apply inline-flex h-[18px] min-w-[18px] items-center justify-center rounded border border-hairline-strong bg-subtle px-1 font-mono text-[10px] leading-none text-ink-muted;
+}
+
+/* View Transition radial theme reveal */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(root) {
+  z-index: 1;
+}
+
+::view-transition-new(root) {
+  z-index: 9999;
+}
+
+/* Thin monochrome scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--scroll-track);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scroll-thumb-hover);
+}

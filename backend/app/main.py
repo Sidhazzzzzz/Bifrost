@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import Settings
 from app.db.session import create_engine, create_session_factory, init_db
@@ -27,6 +28,57 @@ from app.routes.proxy import router as proxy_router
 
 HEALTH_CHECK_TIMEOUT_SECONDS = 2.0
 _SENSITIVE_HEADER_KEYS = frozenset({"x-provider-key", "authorization"})
+_CORS_ALLOW_METHODS = ["GET", "POST", "DELETE", "OPTIONS"]
+_CORS_ALLOW_HEADERS = [
+    "Authorization",
+    "Content-Type",
+    "X-Provider-Key",
+    "X-Upstream-URL",
+    "X-Bifrost-Profile",
+    "X-Bifrost-Cache-Bypass",
+    "X-Bifrost-Route",
+    "X-Tenant-Id",
+]
+_CSP_SKIP_PATHS = frozenset({"/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"})
+_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"strict-origin-when-cross-origin"),
+    (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
+)
+_STRICT_CSP = (
+    b"content-security-policy",
+    b"default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+)
+
+
+class SecurityHeadersMiddleware:
+    """Pure ASGI middleware applying OWASP security headers without buffering streams."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        skip_csp = path in _CSP_SKIP_PATHS
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                raw_headers = list(message.get("headers", []))
+                existing = {name.lower() for name, _ in raw_headers}
+                for name, value in _SECURITY_HEADERS:
+                    if name not in existing:
+                        raw_headers.append((name, value))
+                if not skip_csp and _STRICT_CSP[0] not in existing:
+                    raw_headers.append(_STRICT_CSP)
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
 
 
 def _scrub_value(value: Any) -> Any:
@@ -139,10 +191,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=cfg.CORS_ORIGINS,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=_CORS_ALLOW_METHODS,
+        allow_headers=_CORS_ALLOW_HEADERS,
         expose_headers=BIFROST_EXPOSED_HEADERS,
     )
+    app.add_middleware(SecurityHeadersMiddleware)
 
     app.include_router(proxy_router)
     app.include_router(analytics_router)

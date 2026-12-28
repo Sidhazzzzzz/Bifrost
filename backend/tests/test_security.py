@@ -376,3 +376,93 @@ async def test_sandbox_ignores_daily_budget_cap(db_session: AsyncSession) -> Non
     await db_session.commit()
     # Simulated sandbox spend exceeding $5.00 must never return 429.
     await check_daily_budget(db_session, sandbox_auth, now=now)
+
+
+async def test_security_headers_and_csp_skip_docs() -> None:
+    app = create_app(
+        Settings(_env_file=None, ENV="test", CORS_ORIGINS=["http://localhost:5173"])
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        resp = await client.get("/health/live")
+        assert resp.status_code == 200
+        assert resp.headers["x-content-type-options"] == "nosniff"
+        assert resp.headers["x-frame-options"] == "DENY"
+        assert resp.headers["referrer-policy"] == "strict-origin-when-cross-origin"
+        assert resp.headers["permissions-policy"] == "camera=(), microphone=(), geolocation=()"
+        assert (
+            resp.headers["content-security-policy"]
+            == "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+        )
+
+        # Oversized 413 response must also carry OWASP security headers.
+        resp_413 = await client.post("/health/live", content=b"x" * (MAX_BODY_SIZE_BYTES + 1))
+        assert resp_413.status_code == 413
+        assert resp_413.headers["x-content-type-options"] == "nosniff"
+        assert resp_413.headers["x-frame-options"] == "DENY"
+
+        # Swagger/OpenAPI routes skip strict CSP so interactive docs continue to work.
+        docs_resp = await client.get("/docs")
+        assert docs_resp.status_code == 200
+        assert "content-security-policy" not in docs_resp.headers
+        assert docs_resp.headers["x-content-type-options"] == "nosniff"
+
+        openapi_resp = await client.get("/openapi.json")
+        assert openapi_resp.status_code == 200
+        assert "content-security-policy" not in openapi_resp.headers
+
+
+async def test_cors_uses_explicit_methods_and_headers() -> None:
+    app = create_app(
+        Settings(_env_file=None, ENV="test", CORS_ORIGINS=["http://localhost:5173"])
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        ok_preflight = await client.options(
+            "/v1/chat/completions",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Authorization, X-Provider-Key",
+            },
+        )
+        assert ok_preflight.status_code == 200
+        allowed_methods = {
+            m.strip().upper()
+            for m in ok_preflight.headers.get("access-control-allow-methods", "").split(",")
+            if m.strip()
+        }
+        assert "*" not in allowed_methods
+        assert allowed_methods == {"GET", "POST", "DELETE", "OPTIONS"}
+
+        allowed_headers = {
+            h.strip().lower()
+            for h in ok_preflight.headers.get("access-control-allow-headers", "").split(",")
+            if h.strip()
+        }
+        assert "*" not in allowed_headers
+        assert "authorization" in allowed_headers
+        assert "x-provider-key" in allowed_headers
+
+        bad_method = await client.options(
+            "/v1/chat/completions",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "PATCH",
+            },
+        )
+        assert bad_method.status_code == 400
+
+        bad_header = await client.options(
+            "/v1/chat/completions",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "X-Disallowed-Custom-Header",
+            },
+        )
+        assert bad_header.status_code == 400

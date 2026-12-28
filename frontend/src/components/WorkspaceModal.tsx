@@ -1,0 +1,313 @@
+import { useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  Loader2,
+  Lock,
+  Plus,
+  RotateCcw,
+  ShieldCheck,
+  X,
+} from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
+import { createWorkspace, type CreateWorkspaceResponse } from "../lib/api";
+import { useWorkspace } from "../lib/workspace";
+import { useToast } from "./Toast";
+import { Switch } from "./ui/Switch";
+
+interface WorkspaceModalProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
+  const { workspace, isPrivate, setWorkspace, resetToSandbox } = useWorkspace();
+  const { toast } = useToast();
+
+  const [step, setStep] = useState<"form" | "reveal">("form");
+  const [name, setName] = useState<string>("");
+  const [persistLocal, setPersistLocal] = useState<boolean>(false);
+  const [creating, setCreating] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
+  const [created, setCreated] = useState<CreateWorkspaceResponse | null>(null);
+  const [copied, setCopied] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setStep("form");
+    setName("");
+    setPersistLocal(false);
+    setError(null);
+    setCreated(null);
+    setCopied(false);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || step !== "form") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, step, onClose]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = name.trim();
+    if (!cleaned) {
+      setError("Enter a workspace name.");
+      return;
+    }
+    setCreating(true);
+    setError(null);
+    try {
+      const ws = await createWorkspace(cleaned);
+      setCreated(ws);
+      setWorkspace(
+        { tenantId: ws.tenant_id, name: ws.name, apiKey: ws.api_key },
+        persistLocal
+      );
+      setStep("reveal");
+      toast(`Switched to private workspace "${ws.name}"`, "success");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to create workspace";
+      setError(msg);
+      toast(msg, "error");
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleCopy = async () => {
+    if (!created) return;
+    try {
+      await navigator.clipboard.writeText(created.api_key);
+      setCopied(true);
+      toast("Workspace key copied", "success");
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      toast("Clipboard copy failed", "error");
+    }
+  };
+
+  const handleResetSandbox = () => {
+    resetToSandbox();
+    toast("Switched back to Sandbox · Public Demo", "success");
+    onClose();
+  };
+
+  return (
+    <AnimatePresence>
+      {open && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            onClick={() => {
+              if (step === "form") onClose();
+            }}
+            className="absolute inset-0 bg-black/55 backdrop-blur-[1px]"
+          />
+
+          <motion.div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="workspace-modal-title"
+            initial={{ opacity: 0, scale: 0.96, y: 8 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.96, y: 6 }}
+            transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+            className="relative w-full max-w-md overflow-hidden rounded-xl border border-hairline-strong bg-surface shadow-2xl shadow-black/25 dark:shadow-black/60"
+          >
+            <AnimatePresence mode="wait">
+              {step === "form" ? (
+                <motion.form
+                  key="ws-form"
+                  initial={{ opacity: 0, x: -8 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: -8 }}
+                  transition={{ duration: 0.14 }}
+                  onSubmit={(e) => void handleSubmit(e)}
+                >
+                  <div className="flex items-start justify-between border-b border-hairline px-5 py-4">
+                    <div>
+                      <h2
+                        id="workspace-modal-title"
+                        className="flex items-center gap-2 text-sm font-semibold text-ink"
+                      >
+                        <Lock className="h-3.5 w-3.5 text-positive" />
+                        Create Private Workspace
+                      </h2>
+                      <p className="mt-0.5 text-xs text-ink-muted">
+                        Provision an isolated tenant with its own traces, metrics, and virtual keys.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onClose}
+                      aria-label="Close workspace modal"
+                      className="rounded p-1 text-ink-faint transition-colors hover:bg-subtle hover:text-ink"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div className="space-y-4 px-5 py-5">
+                    <div className="flex items-center justify-between gap-2 rounded-lg border border-hairline bg-canvas px-3 py-2 font-mono text-[11px]">
+                      <span className="text-ink-faint">Active:</span>
+                      <span className="truncate font-medium text-ink">{workspace.name}</span>
+                      {isPrivate && (
+                        <button
+                          type="button"
+                          onClick={handleResetSandbox}
+                          className="ml-auto inline-flex shrink-0 items-center gap-1 rounded border border-hairline px-2 py-0.5 text-[10px] text-ink-muted transition-colors hover:border-hairline-strong hover:text-ink"
+                        >
+                          <RotateCcw className="h-2.5 w-2.5" />
+                          Sandbox
+                        </button>
+                      )}
+                    </div>
+
+                    <label className="block space-y-1.5">
+                      <span className="font-mono text-[11px] font-medium text-ink">
+                        Workspace Name
+                      </span>
+                      <input
+                        type="text"
+                        maxLength={80}
+                        value={name}
+                        onChange={(e) => setName(e.target.value)}
+                        placeholder="e.g. Acme Staging"
+                        className="input-field w-full text-xs"
+                        required
+                        autoFocus
+                      />
+                    </label>
+
+                    <div className="space-y-2 rounded-lg border border-hairline bg-canvas p-3">
+                      <Switch
+                        checked={persistLocal}
+                        onChange={setPersistLocal}
+                        label="Keep key across browser restarts"
+                      />
+                      <p className="text-[11px] leading-relaxed text-ink-faint">
+                        {persistLocal ? (
+                          <span className="text-amber-600 dark:text-amber-400">
+                            Stored in localStorage on this device. Avoid enabling on shared or
+                            public computers.
+                          </span>
+                        ) : (
+                          "Default: stored in sessionStorage only and cleared automatically when this tab closes."
+                        )}
+                      </p>
+                    </div>
+
+                    <div className="flex items-start gap-2 text-[11px] leading-relaxed text-ink-faint">
+                      <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-positive" />
+                      <span>
+                        Your workspace key is SHA-256 hashed on the server. All traces and metrics
+                        are invisible to Sandbox and other tenants.
+                      </span>
+                    </div>
+
+                    {error && (
+                      <div className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 font-mono text-[11px] text-rose-600 dark:text-rose-400">
+                        {error}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-end gap-2 border-t border-hairline bg-canvas/50 px-5 py-3">
+                    <button type="button" onClick={onClose} className="btn-secondary">
+                      Cancel
+                    </button>
+                    <motion.button
+                      type="submit"
+                      whileTap={{ scale: 0.97 }}
+                      disabled={creating}
+                      className="btn-primary"
+                    >
+                      {creating ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Plus className="h-3.5 w-3.5" />
+                      )}
+                      {creating ? "Creating…" : "Create Workspace"}
+                    </motion.button>
+                  </div>
+                </motion.form>
+              ) : (
+                <motion.div
+                  key="ws-reveal"
+                  initial={{ opacity: 0, x: 8 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: 8 }}
+                  transition={{ duration: 0.14 }}
+                >
+                  <div className="border-b border-hairline px-5 py-4">
+                    <h2 id="workspace-modal-title" className="text-sm font-semibold text-ink">
+                      Private workspace ready
+                    </h2>
+                    <p className="mt-0.5 text-xs text-ink-muted">
+                      Active tenant:{" "}
+                      <span className="font-mono text-ink">{created?.name}</span> (
+                      <span className="font-mono text-ink-faint">{created?.tenant_id}</span>)
+                    </p>
+                  </div>
+
+                  <div className="space-y-4 px-5 py-5">
+                    <div className="flex items-start gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-[11px] leading-relaxed text-amber-700 dark:text-amber-300">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        Save this <code className="font-mono">bf_live_*</code> key now. It is shown
+                        once and stored only as a SHA-256 hash.
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2 rounded-lg border border-hairline-strong bg-canvas p-2.5">
+                      <code className="flex-1 select-all break-all font-mono text-xs text-positive">
+                        {created?.api_key}
+                      </code>
+                      <motion.button
+                        type="button"
+                        whileTap={{ scale: 0.95 }}
+                        onClick={() => void handleCopy()}
+                        className="btn-secondary shrink-0"
+                      >
+                        {copied ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-positive" />
+                            Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" />
+                            Copy
+                          </>
+                        )}
+                      </motion.button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-end border-t border-hairline bg-canvas/50 px-5 py-3">
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.97 }}
+                      onClick={onClose}
+                      className="btn-primary"
+                    >
+                      Enter Workspace
+                    </motion.button>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </motion.div>
+        </div>
+      )}
+    </AnimatePresence>
+  );
+}
