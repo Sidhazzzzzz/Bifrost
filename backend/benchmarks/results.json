@@ -1,0 +1,48 @@
+{
+  "timestamp": "2026-12-28T13:41:26.023013+00:00",
+  "mode": "remote:http://backend:8000",
+  "embedder_mode": "fastembed",
+  "profile": "balanced",
+  "model_requested": "gpt-4o",
+  "total_requests": 100,
+  "cache": {
+    "l1_hits": 20,
+    "l1_hit_rate_pct": 20.0,
+    "l1_repeat_recall_pct": 100.0,
+    "l2_hits": 16,
+    "l2_hit_rate_pct": 16.0,
+    "l2_paraphrase_recall_pct": 88.89,
+    "total_hit_rate_pct": 36.0,
+    "misses": 64
+  },
+  "routing": {
+    "fast_count": 27,
+    "frontier_count": 37,
+    "fast_pct_of_misses": 42.19,
+    "frontier_pct_of_misses": 57.81,
+    "escalated_count": 2
+  },
+  "tokens": {
+    "in_orig": 4316,
+    "in_sent": 3167,
+    "saved": 1149,
+    "reduction_pct": 26.62
+  },
+  "cost_usd": {
+    "baseline": 0.05561,
+    "actual": 0.024882,
+    "saved": 0.030728,
+    "reduction_pct": 55.26
+  },
+  "overhead_ms": {
+    "mean": 18.15,
+    "p50": 13.72,
+    "p95": 48.36,
+    "p99": 59.42
+  },
+  "pii_redaction": {
+    "secrets_injected": 12,
+    "redactions_detected": 12,
+    "recall_pct": 100.0
+  }
+}

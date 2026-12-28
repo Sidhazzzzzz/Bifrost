@@ -202,10 +202,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(control_router)
 
     @app.get("/health/live")
+    @app.head("/health/live", include_in_schema=False)
     async def health_live() -> dict[str, str]:
         return {"status": "ok"}
 
     @app.get("/health/ready")
+    @app.head("/health/ready", include_in_schema=False)
     async def health_ready(request: Request) -> JSONResponse:
         redis_status, db_status = await asyncio.gather(
             _check_redis(getattr(request.app.state, "redis", None), logger),

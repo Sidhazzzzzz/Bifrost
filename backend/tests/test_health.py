@@ -46,15 +46,19 @@ def _failing_db() -> MagicMock:
 async def test_health_live(client_factory) -> None:
     async with await client_factory(_healthy_redis()) as client:
         response = await client.get("/health/live")
+        head_response = await client.head("/health/live")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+    assert head_response.status_code == 200
 
 
 async def test_health_ready_healthy(client_factory) -> None:
     async with await client_factory(_healthy_redis()) as client:
         response = await client.get("/health/ready")
+        head_response = await client.head("/health/ready")
     assert response.status_code == 200
     assert response.json() == {"status": "ready", "redis": "ok", "db": "ok"}
+    assert head_response.status_code == 200
 
 
 async def test_health_ready_redis_down(client_factory) -> None:
@@ -78,5 +82,7 @@ async def test_health_ready_both_down(client_factory) -> None:
     redis_mock.ping.side_effect = ConnectionError("redis unreachable")
     async with await client_factory(redis_mock, db_engine=_failing_db()) as client:
         response = await client.get("/health/ready")
+        head_response = await client.head("/health/ready")
     assert response.status_code == 503
     assert response.json() == {"status": "degraded", "redis": "error", "db": "error"}
+    assert head_response.status_code == 503

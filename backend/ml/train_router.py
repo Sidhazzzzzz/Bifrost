@@ -435,6 +435,179 @@ def build_dataset() -> tuple[list[list[dict[str, str]]], list[int], list[str]]:
         for tmpl in sec_templates:
             samples.append((_msg(tmpl.format(topic=topic)), 1, "security_audit"))
 
+    # ---- HARD / BOUNDARY FAST (label 0): ~72 ambiguous prompts ----
+    hard_fast_items = [
+        # Short coding syntax / stdlib lookups
+        "How do I reverse a list in Python without modifying the original?",
+        "What is the regex to match a YYYY-MM-DD date string?",
+        "Write a one-line SQL SELECT to count orders grouped by status.",
+        "How do I center a div vertically and horizontally with CSS flexbox?",
+        "What Python method converts a JSON string into a dictionary?",
+        "How do I check if a key exists in a JavaScript object?",
+        "Give me the git command to undo the last commit but keep changes staged.",
+        "How do I sort a list of dicts by the 'created_at' key in Python?",
+        "What TypeScript type allows a string or null?",
+        "How do I exit vim without saving changes?",
+        "What is the bash command to find files larger than 100MB?",
+        "How do I format a float to 2 decimal places in an f-string?",
+        "How do I read an environment variable in Node.js?",
+        "What is the Docker flag to map host port 8080 to container port 80?",
+        "How do I deduplicate items in a Python list while keeping order?",
+        "Show a quick curl command sending a JSON POST body with a Bearer token.",
+        "What SQL keyword removes duplicate rows from a SELECT result?",
+        "How do I make an async function return a resolved value in Python?",
+        "What is the difference between `==` and `===` in JavaScript?",
+        "How do I list all running systemd services on Linux?",
+        "What pytest flag stops on the first failing test?",
+        "How do I convert a Unix timestamp to an ISO string in JavaScript?",
+        "What HTTP status code means a request exceeded the rate limit?",
+        "How do I rename a local git branch?",
+        # Short conceptual comparisons / explanations
+        "Explain the difference between TCP and UDP in two sentences.",
+        "Briefly compare REST and GraphQL for a mobile app.",
+        "What is the difference between authentication and authorization?",
+        "Explain what an index does in Postgres in plain English.",
+        "Why do people use Redis instead of Postgres for rate limiting?",
+        "In 3 bullets, compare synchronous and asynchronous I/O.",
+        "What is idempotency in HTTP APIs? Give one simple example.",
+        "Briefly explain what a JWT contains (header, payload, signature).",
+        "What is the difference between a process and a thread?",
+        "Explain horizontal vs vertical scaling in one short paragraph.",
+        "What does CORS stand for and why do browsers enforce it?",
+        "Compare `PUT` and `PATCH` in REST endpoints briefly.",
+        "What is the difference between symmetric and asymmetric encryption?",
+        "Explain what a CDN does for static assets in simple terms.",
+        "What is a Python virtual environment and why use one?",
+        "Compare SQL INNER JOIN and LEFT JOIN with a tiny example.",
+        "What is the difference between latency and throughput?",
+        "Explain what Docker Compose is in two sentences.",
+        "What does ACID stand for in databases?",
+        "Explain semantic caching vs exact caching in simple terms.",
+        "What is the difference between 401 Unauthorized and 403 Forbidden?",
+        "Briefly explain what Big-O O(n log n) means.",
+        "What is a webhook compared to polling?",
+        "Explain what rate limiting protects an API against.",
+        # Multi-constraint summaries & formatting
+        "Summarize this incident note in under 25 words without mentioning names: "
+        "Alice restarted the worker after Redis OOM and latency dropped to normal.",
+        "Extract only the HTTP method, path, and status code from: "
+        "'POST /v1/chat/completions returned 429 after 120ms for tenant abc.'",
+        "Rewrite this bug report politely, keeping the exact error code ECONNRESET "
+        "and version 2.4.1 unchanged: 'fix ur broken api ECONNRESET on 2.4.1!'",
+        "List the exact JSON keys from this snippet without changing values: "
+        '{"model": "gpt-4o", "temperature": 0.2, "stream": true}',
+        "Condense these requirements into 3 strict bullets: keep response under 150ms, "
+        "never log API keys, and enforce a 2MB request body limit.",
+        "Turn this slack message into a crisp commit message under 60 chars: "
+        "'Hey fixed the missing null check in user profile email parser'",
+        "Translate this log summary to clear non-technical English: "
+        "'Circuit breaker opened after 5 upstream 503 timeouts in a row.'",
+        "Convert this cron expression to plain English: '0 9 * * 1-5'.",
+        # Simple debugging / typo fixes
+        "Why does `nums = [3, 1, 2]; nums = nums.sort()` set nums to None?",
+        "Fix the missing syntax error in this JSON: {'name': 'Bifrost', 'ok': true}",
+        "Why is my React component logging twice in development mode?",
+        "What causes a Python ModuleNotFoundError after installing with pip?",
+        "Why does `git push` reject my commit with 'non-fast-forward'?",
+        "My fetch call returns a Promise object instead of JSON. What did I miss?",
+        "Why does a Postgres query say 'column \"user\" does not exist' when unquoted?",
+        "Fix this Python indentation/typo: `if x = 5: print('hi')`.",
+        # Mildly ambiguous short paraphrases / trade-off style phrasing
+        "Compare Python list vs tuple memory usage briefly.",
+        "When should I pick SQLite over Postgres for a small side project?",
+        "Explain the basic trade-off between caching TTL length and staleness.",
+        "Give a quick checklist of 4 things to verify before deploying a FastAPI app.",
+        "Explain what a reverse proxy like Nginx does for a backend service.",
+        "How do I debug a 502 Bad Gateway between Nginx and Uvicorn?",
+        "What is the simplest way to benchmark an HTTP endpoint's p95 latency?",
+        "Briefly explain why storing SHA-256 hashes is safer than plaintext API keys.",
+    ]
+    for item in hard_fast_items:
+        samples.append((_msg(item), 0, "hard_fast"))
+
+    # ---- HARD / BOUNDARY FRONTIER (label 1): ~72 concise / subtle prompts ----
+    hard_frontier_items = [
+        # Concise architecture & design without giant walls of text
+        "How do we prevent double-charging during concurrent Stripe webhook retries?",
+        "Should we store tenant configs as Postgres JSONB or normalized tables at 50M rows?",
+        "Why does Raft require a majority quorum, and how do split votes resolve?",
+        "What is the flaw in checking account balance before updating it in two queries?",
+        "Design the cache key schema for a multi-tenant LLM proxy so PII never leaks.",
+        "How would you roll out a zero-downtime Postgres NOT NULL column migration?",
+        "When does consistent hashing fail under hot keys, and how do virtual nodes help?",
+        "Compare pessimistic locking vs optimistic concurrency for inventory reservations.",
+        "How would you handle backpressure between an SSE upstream and a slow mobile client?",
+        "Explain the thundering herd problem on cache expiry and compare two fixes.",
+        "Why can DNS pinning break TLS SNI and HTTP/2 requests to a custom upstream?",
+        "How do you safely isolate untrusted user URLs against DNS rebinding SSRF?",
+        "Compare sliding-window log vs token-bucket rate limiting for bursty LLM traffic.",
+        "How would you migrate a live Redis cache cluster with zero dropped sessions?",
+        "Why does a circuit breaker need a single half-open probe instead of full traffic?",
+        "Design a minimal idempotency-key store that survives worker crashes mid-request.",
+        "What causes write amplification in LSM trees compared to B-trees?",
+        "How would you shard a time-series metrics table to avoid monotonically hot pages?",
+        "Compare event sourcing vs CDC outbox for guaranteeing reliable Kafka publishing.",
+        "Why might global Secondary Indexes in DynamoDB cause throttling under burst writes?",
+        "How do you prevent stale leader writes after a network partition in distributed locks?",
+        "Explain tail-latency amplification in fan-out RPCs and how hedged requests fix it.",
+        "How should an API gateway decide between retrying immediately and failing fast?",
+        "Compare HNSW and IVF-Flat indexes for 10M 384-d embeddings under tight RAM limits.",
+        # Subtle probability / math / ML reasoning
+        "You pick a box at random from 3 boxes (GG, GS, SS) and draw gold. "
+        "What is the chance the other coin is gold?",
+        "Why does MSE perform poorly for heavily imbalanced fraud classification?",
+        "Compare L1 and L2 regularization geometrically when two features are collinear.",
+        "How do you detect and fix probability miscalibration in a binary classifier?",
+        "Why can scaling unit-norm embeddings with StandardScaler hurt linear models?",
+        "Derive why the birthday paradox reaches 50% collision around sqrt(N) samples.",
+        "Explain Simpson's paradox with a concrete A/B testing conversion example.",
+        "Why does cosine similarity degrade when comparing truncated 512-token embeddings?",
+        "When is stratified k-fold cross-validation still optimistic due to template leakage?",
+        "How does the variance-bias trade-off change as logistic regression C shrinks?",
+        "What makes cross-entropy loss convex for logistic regression but not for MLPs?",
+        "Show why taking the mean of per-bucket p95 latencies gives the wrong global p95.",
+        "How many samples do you need to detect a 1% conversion lift with 80% power?",
+        "Explain why precision-recall AUC is preferred over ROC-AUC for rare anomalies.",
+        "Derive the expected wait time until the first retry succeeds with exponential backoff.",
+        "Why does dropping correlated features change SHAP attribution values?",
+        # Subtle debugging, concurrency, security (no fenced code blocks)
+        "Our async FastAPI server freezes for 2s during embedding calls. Diagnose why.",
+        "A client disconnects mid-SSE stream and our breaker flips from half-open to closed. Why?",
+        "Why does Python's regex backtracking stall on 50,000 nested '{' characters?",
+        "How could an attacker bypass a regex SSRF blocklist using CGNAT or IPv6-mapped IPs?",
+        "Why does validating a URL host in Python before httpx connects leave a TOCTOU gap?",
+        "Two Postgres transactions lock rows in opposite order under load. How do we eliminate it?",
+        "Our Node/Python proxy leaks tenant A's semantic cache hit to tenant B on short prompts.",
+        "How do you verify a credit card redactor doesn't corrupt order IDs or timestamps?",
+        "Why is CORS not a defense against CSRF or server-side API abuse?",
+        "How can JWT algorithm confusion let an attacker forge tokens with a public key?",
+        "A Docker container runs as root with a writable mounted socket. Trace the escape path.",
+        "Why does prompt injection via retrieved docs threaten tool-calling LLM agents?",
+        "Our p99 latency spikes every 5 minutes only after adding Redis MGET hydration. Explain.",
+        "How can a weak cache key omitting response_format or max_tokens break JSON callers?",
+        "Why does storing raw provider keys in localStorage raise XSS blast radius?",
+        "How do you keep a FastAPI + fastembed + ONNX container strictly under 512MB RSS?",
+        # Ambiguous / nuanced engineering trade-offs
+        "Evaluate whether we should route tool-calling prompts to a fast model at all.",
+        "Compare Brier score vs log-loss when calibrating a thresholded routing model.",
+        "Explain the trade-off between aggressive prompt compression and instruction adherence.",
+        "When does adding an L2 semantic cache hurt total latency instead of helping?",
+        "Analyze the risk of fail-open vs fail-closed rate limiting during a Redis outage.",
+        "Should daily budget caps block sandbox demo traffic or only rate-limit by RPM?",
+        "Compare storing audit diffs inline in Postgres vs offloading blobs to object storage.",
+        "How would you design regression tests for non-deterministic LLM gateway fallbacks?",
+        "What invariants guarantee a streaming proxy never double-counts or drops usage logs?",
+        "Explain why greedy shortest-path routing breaks when weights are dynamic and delayed.",
+        "Compare soft-revocation vs hard-deletion for hashed virtual API keys in audit logs.",
+        "How do you balance recall vs false positives in entropy-based secret redaction?",
+        "Evaluate the trade-off between pre-loading ML models at Docker build vs cold start.",
+        "Why is a single-worker uvicorn process often safer than 4 workers on 512MB RAM?",
+        "Compare cursor pagination vs offset pagination for a high-write trace log table.",
+        "How would you structure an SLO and burn-rate alert for an LLM routing gateway?",
+    ]
+    for item in hard_frontier_items:
+        samples.append((_msg(item), 1, "hard_frontier"))
+
     messages_list = [s[0] for s in samples]
     labels = [s[1] for s in samples]
     categories = [s[2] for s in samples]
@@ -478,15 +651,17 @@ def train_and_export(
     import onnxruntime as ort
     from skl2onnx import convert_sklearn
     from skl2onnx.common.data_types import FloatTensorType
+    from sklearn.compose import ColumnTransformer
     from sklearn.linear_model import LogisticRegression
     from sklearn.metrics import (
         accuracy_score,
+        brier_score_loss,
         f1_score,
         precision_score,
         recall_score,
         roc_auc_score,
     )
-    from sklearn.model_selection import train_test_split
+    from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
     from sklearn.pipeline import Pipeline
     from sklearn.preprocessing import StandardScaler
 
@@ -499,7 +674,10 @@ def train_and_export(
     )
     embeddings = _embed_messages(messages_list, use_test_embedder=use_test_embedder)
     X = np.vstack(
-        [build_feature_vector(emb, msgs) for emb, msgs in zip(embeddings, messages_list)]
+        [
+            build_feature_vector(emb, msgs)
+            for emb, msgs in zip(embeddings, messages_list, strict=True)
+        ]
     ).astype(np.float32)
     assert X.shape == (len(y), TOTAL_FEATURE_DIM), f"Unexpected shape: {X.shape}"
 
@@ -507,28 +685,52 @@ def train_and_export(
         X, y, test_size=0.2, stratify=y, random_state=SEED
     )
 
+    emb_cols = list(range(EMBEDDING_DIM))
+    struct_cols = list(range(EMBEDDING_DIM, TOTAL_FEATURE_DIM))
+    preprocessor = ColumnTransformer(
+        [
+            ("emb", "passthrough", emb_cols),
+            ("struct", StandardScaler(), struct_cols),
+        ],
+        remainder="drop",
+    )
     pipe = Pipeline(
         [
-            ("scaler", StandardScaler()),
-            ("clf", LogisticRegression(C=1.5, max_iter=1000, random_state=SEED)),
+            ("prep", preprocessor),
+            ("clf", LogisticRegression(C=0.25, max_iter=1000, random_state=SEED)),
         ]
     )
+
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+    cv_f1_scores = cross_val_score(pipe, X, y, cv=cv, scoring="f1")
+    cv_f1_mean = round(float(np.mean(cv_f1_scores)), 4)
+    cv_f1_std = round(float(np.std(cv_f1_scores)), 4)
+
     pipe.fit(X_train, y_train)
 
     y_prob = pipe.predict_proba(X_test)[:, 1]
     y_pred = (y_prob >= PROFILE_THRESHOLDS["balanced"]).astype(np.int64)
+    brier = round(float(brier_score_loss(y_test, y_prob)), 4)
 
+    q10, q25, q50, q75, q90 = np.quantile(y_prob, [0.1, 0.25, 0.5, 0.75, 0.9])
     metrics = {
         "accuracy": round(float(accuracy_score(y_test, y_pred)), 4),
         "precision": round(float(precision_score(y_test, y_pred)), 4),
         "recall": round(float(recall_score(y_test, y_pred)), 4),
         "f1": round(float(f1_score(y_test, y_pred)), 4),
         "roc_auc": round(float(roc_auc_score(y_test, y_prob)), 4),
+        "brier_score": brier,
+        "cv_f1_mean": cv_f1_mean,
+        "cv_f1_std": cv_f1_std,
     }
     print(
+        f"5-fold CV F1: {cv_f1_mean:.4f} +/- {cv_f1_std:.4f}\n"
         f"Held-out test ({len(y_test)} samples): "
         f"acc={metrics['accuracy']:.4f} prec={metrics['precision']:.4f} "
-        f"rec={metrics['recall']:.4f} f1={metrics['f1']:.4f} roc_auc={metrics['roc_auc']:.4f}"
+        f"rec={metrics['recall']:.4f} f1={metrics['f1']:.4f} "
+        f"roc_auc={metrics['roc_auc']:.4f} brier={brier:.4f}\n"
+        f"Prob quantiles: min={float(y_prob.min()):.3f} p10={q10:.3f} p25={q25:.3f} "
+        f"p50={q50:.3f} p75={q75:.3f} p90={q90:.3f} max={float(y_prob.max()):.3f}"
     )
 
     output_dir.mkdir(parents=True, exist_ok=True)

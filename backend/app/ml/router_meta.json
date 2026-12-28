@@ -16,11 +16,11 @@
     "1": "frontier"
   },
   "dataset": {
-    "total": 480,
-    "train": 384,
-    "test": 96,
-    "fast": 240,
-    "frontier": 240,
+    "total": 624,
+    "train": 499,
+    "test": 125,
+    "fast": 312,
+    "frontier": 312,
     "categories": {
       "qa": 48,
       "summarization": 48,
@@ -31,15 +31,20 @@
       "system_design": 48,
       "debugging": 48,
       "algorithm_proof": 48,
-      "security_audit": 48
+      "security_audit": 48,
+      "hard_fast": 72,
+      "hard_frontier": 72
     }
   },
   "metrics": {
-    "accuracy": 1.0,
-    "precision": 1.0,
-    "recall": 1.0,
-    "f1": 1.0,
-    "roc_auc": 1.0
+    "accuracy": 0.944,
+    "precision": 0.9661,
+    "recall": 0.9194,
+    "f1": 0.9421,
+    "roc_auc": 0.9877,
+    "brier_score": 0.05,
+    "cv_f1_mean": 0.9149,
+    "cv_f1_std": 0.027
   },
   "profile_thresholds": {
     "eco": 0.72,
@@ -48,7 +53,7 @@
     "aggressive": 0.8
   },
   "escalation_margin": 0.08,
-  "onnx_size_bytes": 8261,
+  "onnx_size_bytes": 5466,
   "ort_max_abs_diff": 1.2e-07,
   "seed": 42
 }

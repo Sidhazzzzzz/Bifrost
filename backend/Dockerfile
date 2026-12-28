@@ -21,6 +21,8 @@ RUN mkdir -p app && touch app/__init__.py && \
 
 FROM python:3.12-slim AS runtime
 
+ARG PRELOAD_MODELS=false
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:$PATH" \
@@ -36,7 +38,14 @@ WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
 COPY --chown=bifrost:bifrost pyproject.toml ./
 COPY --chown=bifrost:bifrost app ./app
-RUN mkdir -p /app/.cache/fastembed /app/.cache/tiktoken && chown -R bifrost:bifrost /app
+RUN mkdir -p /app/.cache/fastembed /app/.cache/tiktoken && \
+    if [ "$PRELOAD_MODELS" = "true" ]; then \
+      python -c "from fastembed import TextEmbedding; import tiktoken; \
+TextEmbedding(model_name='BAAI/bge-small-en-v1.5', cache_dir='/app/.cache/fastembed', threads=2); \
+tiktoken.get_encoding('o200k_base'); \
+tiktoken.get_encoding('cl100k_base')"; \
+    fi && \
+    chown -R bifrost:bifrost /app
 
 USER bifrost
 
