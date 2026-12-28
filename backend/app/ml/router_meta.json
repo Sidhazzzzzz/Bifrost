@@ -1,0 +1,54 @@
+{
+  "feature_version": "v1",
+  "embedding_model": "BAAI/bge-small-en-v1.5",
+  "embedding_dim": 384,
+  "structural_features": [
+    "norm_token_count",
+    "has_code_block",
+    "norm_question_count",
+    "norm_constraint_count",
+    "reasoning_keyword_density",
+    "norm_turn_depth"
+  ],
+  "total_feature_dim": 390,
+  "class_labels": {
+    "0": "fast",
+    "1": "frontier"
+  },
+  "dataset": {
+    "total": 480,
+    "train": 384,
+    "test": 96,
+    "fast": 240,
+    "frontier": 240,
+    "categories": {
+      "qa": 48,
+      "summarization": 48,
+      "translation": 48,
+      "classification": 48,
+      "formatting": 48,
+      "math": 48,
+      "system_design": 48,
+      "debugging": 48,
+      "algorithm_proof": 48,
+      "security_audit": 48
+    }
+  },
+  "metrics": {
+    "accuracy": 1.0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0,
+    "roc_auc": 1.0
+  },
+  "profile_thresholds": {
+    "eco": 0.72,
+    "balanced": 0.5,
+    "quality": 0.25,
+    "aggressive": 0.8
+  },
+  "escalation_margin": 0.08,
+  "onnx_size_bytes": 8261,
+  "ort_max_abs_diff": 1.2e-07,
+  "seed": 42
+}

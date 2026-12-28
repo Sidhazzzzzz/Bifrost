@@ -40,11 +40,13 @@ docker-compose.override.yml
 *.db-wal
 *.db-shm
 
-# ONNX models (allow tracked models under backend/app/models/)
+# ONNX models (allow tracked models under backend/app/models/ and backend/app/ml/)
 *.onnx
 !backend/app/models/
 !backend/app/models/*.onnx
 !backend/app/models/**/*.onnx
+!backend/app/ml/
+!backend/app/ml/*.onnx
 
 # OS & editors
 .DS_Store

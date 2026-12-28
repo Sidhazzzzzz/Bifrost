@@ -7,11 +7,17 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 
-from app.pipeline.cache import SemanticCache, should_bypass_cache, stream_cached_completion
+from app.pipeline.cache import (
+    SemanticCache,
+    _embedding_query_text,
+    should_bypass_cache,
+    stream_cached_completion,
+)
 from app.pipeline.compressor import compress_messages
 from app.pipeline.guard import authenticate_api_key, check_daily_budget, check_rate_limit
 from app.pipeline.pricing import calculate_costs, count_messages_tokens, infer_provider, list_models
 from app.pipeline.redactor import redact_text
+from app.pipeline.router import ComplexityRouter
 from app.pipeline.telemetry import TelemetryRecord, persist_request_telemetry
 from app.pipeline.upstream import (
     CircuitOpenError,
@@ -29,7 +35,8 @@ router = APIRouter(prefix="/v1", tags=["proxy"])
 BIFROST_EXPOSED_HEADERS = [
     "X-Bifrost-Trace-Id", "X-Bifrost-Mode", "X-Bifrost-Cache", "X-Bifrost-Similarity",
     "X-Bifrost-Model-Served", "X-Bifrost-Tokens-Saved", "X-Bifrost-Cost-Saved-Usd",
-    "X-Bifrost-Overhead-Ms", "X-Bifrost-Redactions",
+    "X-Bifrost-Overhead-Ms", "X-Bifrost-Redactions", "X-Bifrost-Complexity-Score",
+    "X-Bifrost-Escalated",
 ]
 
 
@@ -52,7 +59,10 @@ def _headers(
         "X-Bifrost-Cost-Saved-Usd": f"{saved_usd:.6f}",
         "X-Bifrost-Overhead-Ms": f"{ctx['overhead_ms']:.2f}",
         "X-Bifrost-Redactions": str(ctx["redaction_count"]),
+        "X-Bifrost-Escalated": "true" if ctx.get("escalated") else "false",
     }
+    if ctx.get("complexity_score") is not None:
+        h["X-Bifrost-Complexity-Score"] = f"{ctx['complexity_score']:.4f}"
     if ctx["cache_status"] == "L2_SEMANTIC" and ctx["similarity_score"] is not None:
         h["X-Bifrost-Similarity"] = f"{ctx['similarity_score']:.4f}"
     if stream:
@@ -155,7 +165,8 @@ async def _finalize_and_persist(
         TelemetryRecord(
             trace_id=ctx["trace_id"], tenant_id=ctx["tenant_id"], provider=provider,
             model_requested=ctx["model_requested"], model_served=model_served,
-            cache_status=ctx["cache_status"], profile=ctx["profile"], escalated=False,
+            cache_status=ctx["cache_status"], profile=ctx["profile"],
+            escalated=bool(ctx.get("escalated", False)),
             similarity_score=ctx["similarity_score"], tokens_in_orig=ctx["tokens_in_orig"],
             tokens_in_sent=tokens_in_sent, tokens_out=tokens_out, cost_baseline_usd=cost_base,
             cost_actual_usd=cost_actual, overhead_ms=ctx["overhead_ms"], ttft_ms=ttft_ms,
@@ -199,6 +210,7 @@ async def chat_completions(
     x_upstream_url: str | None = Header(default=None, alias="X-Upstream-URL"),
     x_bifrost_profile: str | None = Header(default=None, alias="X-Bifrost-Profile"),
     x_bifrost_cache_bypass: str | None = Header(default=None, alias="X-Bifrost-Cache-Bypass"),
+    x_bifrost_route: str | None = Header(default=None, alias="X-Bifrost-Route"),
 ) -> JSONResponse | StreamingResponse:
     req_start, trace_id = time.perf_counter(), uuid.uuid4().hex
     cfg = request.app.state.settings
@@ -263,11 +275,12 @@ async def chat_completions(
         "tokens_in_orig": tokens_in_orig, "redaction_count": redaction_count,
         "stage_timings": timings, "redacted_messages": redacted_messages,
         "cache_params": cache_params, "miss_vector": miss_vector, "overhead_ms": 0.0,
+        "escalated": False, "complexity_score": None,
         "diff_payload": {"redaction_tags": redaction_tags},
     }
 
     if hit is not None and hit.completion is not None:
-        timings.update({"compress_ms": 0.0, "upstream_ms": 0.0})
+        timings.update({"route_ms": 0.0, "compress_ms": 0.0, "upstream_ms": 0.0})
         ctx["overhead_ms"] = (time.perf_counter() - req_start) * 1000
         model_served = hit.model_served or body.model
         provider = "sandbox" if mode == "sandbox" else infer_provider(model_served)
@@ -293,13 +306,35 @@ async def chat_completions(
         background_tasks.add_task(_finalize_and_persist, ctx, **persist_kw)
         return JSONResponse(status_code=200, content=hit.completion, headers=hdr)
 
+    model_served = body.model
+    router_engine: ComplexityRouter | None = getattr(request.app.state, "router", None)
+    t0 = time.perf_counter()
+    if router_engine is not None:
+        tools_arg = getattr(body, "tools", None)
+        if miss_vector is None and router_engine.needs_embedding(
+            model_requested=body.model, tools=tools_arg, route_mode=x_bifrost_route
+        ):
+            embedder = getattr(request.app.state, "embedder", None)
+            q_text = _embedding_query_text(redacted_messages)
+            if embedder is not None and q_text:
+                miss_vector = await embedder.embed(q_text)
+                ctx["miss_vector"] = miss_vector
+        decision = await router_engine.route(
+            miss_vector, redacted_messages, model_requested=body.model,
+            profile=profile, tools=tools_arg, route_mode=x_bifrost_route,
+            token_count=tokens_in_orig,
+        )
+        model_served = decision.model_served
+        ctx["escalated"] = decision.escalated
+        ctx["complexity_score"] = decision.complexity_score
+    timings["route_ms"] = round((time.perf_counter() - t0) * 1000, 2)
+
     t0 = time.perf_counter()
     comp = compress_messages(redacted_messages, profile=profile, model=body.model)
     timings["compress_ms"] = round((time.perf_counter() - t0) * 1000, 2)
     ctx["diff_payload"] = {**comp.diff_payload, "redaction_tags": redaction_tags}
     ctx["overhead_ms"] = (time.perf_counter() - req_start) * 1000
-    model_served = body.model
-    provider = "sandbox" if mode == "sandbox" else infer_provider(body.model)
+    provider = "sandbox" if mode == "sandbox" else infer_provider(model_served)
 
     if mode == "sandbox":
         t0 = time.perf_counter()
@@ -339,7 +374,7 @@ async def chat_completions(
     assert provider_key is not None
     try:
         provider, model_served, breaker = await request.app.state.circuit_breakers.acquire_target(
-            provider, body.model
+            provider, model_served
         )
     except CircuitOpenError as exc:
         raise HTTPException(
