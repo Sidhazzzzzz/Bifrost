@@ -1,0 +1,573 @@
+import asyncio
+import hashlib
+import json
+import math
+import time
+import uuid
+from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any
+from urllib.parse import urlparse, urlunparse
+
+import httpx
+import structlog
+
+from app.pipeline.guard import resolve_and_validate_upstream_url
+from app.pipeline.pricing import PROVIDER_BASE_URLS, count_messages_tokens, count_tokens
+
+DEFAULT_FAILURE_THRESHOLD = 5
+DEFAULT_COOLDOWN_SECONDS = 30.0
+SANDBOX_INTER_TOKEN_DELAY_S = 0.015
+
+logger = structlog.get_logger("bifrost.upstream")
+
+
+class CircuitState(StrEnum):
+    CLOSED = "closed"
+    OPEN = "open"
+    HALF_OPEN = "half_open"
+
+
+class CircuitOpenError(RuntimeError):
+    def __init__(self, provider: str, retry_after_s: int) -> None:
+        super().__init__(f"Circuit breaker open for provider '{provider}'")
+        self.provider = provider
+        self.retry_after_s = max(1, retry_after_s)
+
+
+class UpstreamError(RuntimeError):
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+class CircuitBreaker:
+    """Async per-provider circuit breaker: CLOSED -> OPEN (5 failures) -> HALF_OPEN (30s)."""
+
+    def __init__(
+        self,
+        provider: str,
+        *,
+        failure_threshold: int = DEFAULT_FAILURE_THRESHOLD,
+        cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.provider = provider
+        self.failure_threshold = failure_threshold
+        self.cooldown_seconds = cooldown_seconds
+        self._clock = clock
+        self._lock = asyncio.Lock()
+        self.state = CircuitState.CLOSED
+        self.consecutive_failures = 0
+        self._opened_at: float | None = None
+        self._probe_in_flight = False
+
+    def seconds_until_retry(self) -> int:
+        if self._opened_at is None:
+            return max(1, math.ceil(self.cooldown_seconds))
+        remaining = self.cooldown_seconds - (self._clock() - self._opened_at)
+        return max(1, math.ceil(remaining))
+
+    async def before_request(self) -> bool:
+        async with self._lock:
+            if self.state == CircuitState.CLOSED:
+                return True
+            if self.state == CircuitState.OPEN:
+                if (
+                    self._opened_at is not None
+                    and self._clock() - self._opened_at >= self.cooldown_seconds
+                ):
+                    self.state = CircuitState.HALF_OPEN
+                    self._probe_in_flight = True
+                    logger.info("circuit_breaker_half_open", provider=self.provider)
+                    return True
+                return False
+            # HALF_OPEN: permit a single probe request at a time.
+            if self._probe_in_flight:
+                return False
+            self._probe_in_flight = True
+            return True
+
+    async def record_success(self) -> None:
+        async with self._lock:
+            if self.state != CircuitState.CLOSED:
+                logger.info("circuit_breaker_closed", provider=self.provider)
+            self.state = CircuitState.CLOSED
+            self.consecutive_failures = 0
+            self._opened_at = None
+            self._probe_in_flight = False
+
+    async def record_failure(self) -> None:
+        async with self._lock:
+            self._probe_in_flight = False
+            self.consecutive_failures += 1
+            if (
+                self.state == CircuitState.HALF_OPEN
+                or self.consecutive_failures >= self.failure_threshold
+            ):
+                self.state = CircuitState.OPEN
+                self._opened_at = self._clock()
+                logger.warning(
+                    "circuit_breaker_open",
+                    provider=self.provider,
+                    failures=self.consecutive_failures,
+                    cooldown_seconds=self.cooldown_seconds,
+                )
+
+
+class CircuitBreakerRegistry:
+    def __init__(
+        self,
+        *,
+        failure_threshold: int = DEFAULT_FAILURE_THRESHOLD,
+        cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+        fallbacks: dict[str, tuple[str, str]] | None = None,
+    ) -> None:
+        self.failure_threshold = failure_threshold
+        self.cooldown_seconds = cooldown_seconds
+        self._clock = clock
+        self._fallbacks = fallbacks or {}
+        self._breakers: dict[str, CircuitBreaker] = {}
+
+    def get(self, provider: str) -> CircuitBreaker:
+        breaker = self._breakers.get(provider)
+        if breaker is None:
+            breaker = CircuitBreaker(
+                provider,
+                failure_threshold=self.failure_threshold,
+                cooldown_seconds=self.cooldown_seconds,
+                clock=self._clock,
+            )
+            self._breakers[provider] = breaker
+        return breaker
+
+    async def acquire_target(
+        self,
+        provider: str,
+        model: str,
+        *,
+        extra_fallbacks: Sequence[tuple[str, str]] = (),
+    ) -> tuple[str, str, CircuitBreaker]:
+        primary = self.get(provider)
+        if await primary.before_request():
+            return provider, model, primary
+
+        candidates: list[tuple[str, str]] = list(extra_fallbacks)
+        if provider in self._fallbacks:
+            candidates.append(self._fallbacks[provider])
+
+        for fb_provider, fb_model in candidates:
+            fb_breaker = self.get(fb_provider)
+            if await fb_breaker.before_request():
+                logger.warning(
+                    "circuit_breaker_fallback",
+                    from_provider=provider,
+                    to_provider=fb_provider,
+                    to_model=fb_model,
+                )
+                return fb_provider, fb_model, fb_breaker
+
+        raise CircuitOpenError(provider, primary.seconds_until_retry())
+
+
+def create_http_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        http2=True,
+        timeout=httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=5.0),
+        follow_redirects=False,
+    )
+
+
+def normalize_chat_completions_url(base_or_full_url: str) -> str:
+    stripped = base_or_full_url.rstrip("/")
+    if stripped.endswith("/chat/completions"):
+        return stripped
+    parsed = urlparse(stripped)
+    path = parsed.path.rstrip("/")
+    if path.endswith(("/v1", "/v1beta/openai", "/openai")):
+        new_path = f"{path}/chat/completions"
+    else:
+        new_path = f"{path}/v1/chat/completions"
+    return urlunparse(parsed._replace(path=new_path))
+
+
+def _pin_url_to_ip(url: str, pinned_ip: str) -> tuple[str, str, str]:
+    parsed = urlparse(url)
+    hostname = parsed.hostname or ""
+    port = parsed.port
+    default_port = 443 if parsed.scheme == "https" else 80
+    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    if port is not None and port != default_port:
+        pinned_netloc = f"{ip_host}:{port}"
+        host_header = f"{hostname}:{port}"
+    else:
+        pinned_netloc = ip_host
+        host_header = hostname
+    pinned_url = urlunparse(parsed._replace(netloc=pinned_netloc))
+    return pinned_url, host_header, hostname
+
+
+async def resolve_live_target(
+    provider: str,
+    custom_upstream_url: str | None,
+) -> tuple[str, str | None]:
+    """Return (chat_completions_url, pinned_ip). Custom URLs are SSRF-validated and IP-pinned."""
+    if custom_upstream_url:
+        normalized = normalize_chat_completions_url(custom_upstream_url.strip())
+        validated_url, pinned_ip = await resolve_and_validate_upstream_url(normalized)
+        return validated_url, pinned_ip
+
+    base = PROVIDER_BASE_URLS.get(provider)
+    if not base:
+        raise ValueError(f"No default upstream URL configured for provider '{provider}'")
+    return normalize_chat_completions_url(base), None
+
+
+def _build_live_request(
+    client: httpx.AsyncClient,
+    *,
+    payload: dict[str, Any],
+    api_key: str,
+    target_url: str,
+    stream: bool,
+    pinned_ip: str | None,
+) -> httpx.Request:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream" if stream else "application/json",
+    }
+    extensions: dict[str, Any] = {}
+    request_url = target_url
+    if pinned_ip is not None:
+        request_url, host_header, sni_hostname = _pin_url_to_ip(target_url, pinned_ip)
+        headers["Host"] = host_header
+        if urlparse(target_url).scheme == "https" and sni_hostname:
+            # Preserve TLS SNI and cert hostname check against the pinned IP.
+            extensions["sni_hostname"] = sni_hostname
+
+    return client.build_request(
+        "POST",
+        request_url,
+        json=payload,
+        headers=headers,
+        extensions=extensions,
+    )
+
+
+@dataclass
+class StreamMetrics:
+    model_served: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    finish_reasons: list[str] = field(default_factory=lambda: ["stop"])
+    ttft_ms: float = 0.0
+    _saw_token: bool = False
+    _finish_set: set[str] = field(default_factory=set)
+    _output_chunks: list[str] = field(default_factory=list)
+
+
+def _extract_last_user_prompt(messages: Sequence[dict[str, Any]]) -> str:
+    for message in reversed(messages):
+        if message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(content, list):
+            parts = [
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            ]
+            joined = " ".join(p for p in parts if isinstance(p, str)).strip()
+            if joined:
+                return joined
+    return ""
+
+
+def generate_sandbox_reply(messages: Sequence[dict[str, Any]], model: str) -> str:
+    prompt = _extract_last_user_prompt(messages)
+    digest = hashlib.sha256(f"{model}:{prompt}".encode()).hexdigest()[:8]
+    snippet = prompt[:80] + ("..." if len(prompt) > 80 else "")
+    if snippet:
+        return (
+            f"[Bifrost Sandbox {model} #{digest}] Processed your request: "
+            f'"{snippet}". No external LLM API was called.'
+        )
+    return (
+        f"[Bifrost Sandbox {model} #{digest}] Ready. "
+        "Send a message to test routing, streaming, and telemetry at zero API spend."
+    )
+
+
+def build_sandbox_completion(
+    messages: Sequence[dict[str, Any]],
+    model: str,
+    *,
+    prompt_tokens: int | None = None,
+) -> tuple[dict[str, Any], int, int]:
+    reply = generate_sandbox_reply(messages, model)
+    in_tokens = (
+        prompt_tokens if prompt_tokens is not None else count_messages_tokens(messages, model)
+    )
+    out_tokens = count_tokens(reply, model)
+    body = {
+        "id": f"chatcmpl-sbx-{uuid.uuid4().hex[:16]}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": reply},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": in_tokens,
+            "completion_tokens": out_tokens,
+            "total_tokens": in_tokens + out_tokens,
+        },
+    }
+    return body, in_tokens, out_tokens
+
+
+async def stream_sandbox_completion(
+    messages: Sequence[dict[str, Any]],
+    model: str,
+    metrics: StreamMetrics,
+    *,
+    request_start: float,
+    include_usage: bool = False,
+    inter_token_delay_s: float = SANDBOX_INTER_TOKEN_DELAY_S,
+) -> AsyncIterator[bytes]:
+    reply = generate_sandbox_reply(messages, model)
+    completion_id = f"chatcmpl-sbx-{uuid.uuid4().hex[:16]}"
+    created = int(time.time())
+    words = reply.split(" ")
+
+    role_chunk = {
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"role": "assistant", "content": ""},
+                "finish_reason": None,
+            }
+        ],
+    }
+    yield f"data: {json.dumps(role_chunk)}\n\n".encode()
+
+    for idx, word in enumerate(words):
+        if idx > 0 and inter_token_delay_s > 0:
+            await asyncio.sleep(inter_token_delay_s)
+        piece = word if idx == 0 else f" {word}"
+        if not metrics._saw_token:
+            metrics._saw_token = True
+            metrics.ttft_ms = (time.perf_counter() - request_start) * 1000
+        metrics._output_chunks.append(piece)
+        chunk = {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+        }
+        yield f"data: {json.dumps(chunk)}\n\n".encode()
+
+    metrics.output_tokens = count_tokens("".join(metrics._output_chunks), model)
+    metrics.finish_reasons = ["stop"]
+
+    stop_chunk = {
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+    }
+    yield f"data: {json.dumps(stop_chunk)}\n\n".encode()
+
+    if include_usage:
+        usage_chunk = {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [],
+            "usage": {
+                "prompt_tokens": metrics.input_tokens,
+                "completion_tokens": metrics.output_tokens,
+                "total_tokens": metrics.input_tokens + metrics.output_tokens,
+            },
+        }
+        yield f"data: {json.dumps(usage_chunk)}\n\n".encode()
+
+    yield b"data: [DONE]\n\n"
+
+
+async def execute_live_json(
+    client: httpx.AsyncClient,
+    breaker: CircuitBreaker,
+    *,
+    payload: dict[str, Any],
+    api_key: str,
+    target_url: str,
+    pinned_ip: str | None,
+) -> tuple[int, dict[str, Any]]:
+    request = _build_live_request(
+        client,
+        payload=payload,
+        api_key=api_key,
+        target_url=target_url,
+        stream=False,
+        pinned_ip=pinned_ip,
+    )
+    try:
+        response = await client.send(request)
+    except httpx.TimeoutException as exc:
+        await breaker.record_failure()
+        raise UpstreamError(504, "Upstream provider timed out") from exc
+    except httpx.TransportError as exc:
+        await breaker.record_failure()
+        raise UpstreamError(502, "Upstream provider connection error") from exc
+
+    if response.status_code >= 500:
+        await breaker.record_failure()
+        raise UpstreamError(response.status_code, f"Upstream error ({response.status_code})")
+
+    await breaker.record_success()
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise UpstreamError(502, "Upstream returned invalid JSON") from exc
+    return response.status_code, data
+
+
+def _update_metrics_from_sse_line(
+    line: str,
+    metrics: StreamMetrics,
+    request_start: float,
+) -> None:
+    if not line.startswith("data:"):
+        return
+    raw = line[5:].strip()
+    if not raw or raw == "[DONE]":
+        return
+    try:
+        event = json.loads(raw)
+    except ValueError:
+        return
+    if not isinstance(event, dict):
+        return
+    model = event.get("model")
+    if isinstance(model, str) and model:
+        metrics.model_served = model
+    choices = event.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta")
+            if isinstance(delta, dict):
+                content = delta.get("content")
+                if isinstance(content, str) and content:
+                    if not metrics._saw_token:
+                        metrics._saw_token = True
+                        metrics.ttft_ms = (time.perf_counter() - request_start) * 1000
+                    metrics._output_chunks.append(content)
+            reason = choice.get("finish_reason")
+            if isinstance(reason, str) and reason:
+                metrics._finish_set.add(reason)
+    usage = event.get("usage")
+    if isinstance(usage, dict):
+        in_tok = usage.get("prompt_tokens")
+        out_tok = usage.get("completion_tokens")
+        if isinstance(in_tok, int):
+            metrics.input_tokens = in_tok
+        if isinstance(out_tok, int):
+            metrics.output_tokens = out_tok
+
+
+async def open_live_stream(
+    client: httpx.AsyncClient,
+    breaker: CircuitBreaker,
+    *,
+    payload: dict[str, Any],
+    api_key: str,
+    target_url: str,
+    pinned_ip: str | None,
+    metrics: StreamMetrics,
+    request_start: float,
+) -> tuple[int, AsyncIterator[bytes] | dict[str, Any]]:
+    """Open a streaming upstream request with zero-buffer SSE pass-through."""
+    request = _build_live_request(
+        client,
+        payload=payload,
+        api_key=api_key,
+        target_url=target_url,
+        stream=True,
+        pinned_ip=pinned_ip,
+    )
+    try:
+        response = await client.send(request, stream=True)
+    except httpx.TimeoutException as exc:
+        await breaker.record_failure()
+        raise UpstreamError(504, "Upstream provider timed out") from exc
+    except httpx.TransportError as exc:
+        await breaker.record_failure()
+        raise UpstreamError(502, "Upstream provider connection error") from exc
+
+    if response.status_code >= 500:
+        await response.aread()
+        await response.aclose()
+        await breaker.record_failure()
+        raise UpstreamError(response.status_code, f"Upstream error ({response.status_code})")
+
+    if response.status_code >= 400:
+        raw_body = await response.aread()
+        await response.aclose()
+        await breaker.record_success()
+        try:
+            err_json = json.loads(raw_body)
+        except ValueError:
+            err_json = {"error": {"message": f"Upstream returned HTTP {response.status_code}"}}
+        return response.status_code, err_json
+
+    async def _iter_sse() -> AsyncIterator[bytes]:
+        line_buffer = ""
+        failed = False
+        try:
+            async for chunk in response.aiter_bytes():
+                if not chunk:
+                    continue
+                # Yield raw bytes immediately before parsing telemetry metadata.
+                yield chunk
+                line_buffer += chunk.decode("utf-8", errors="ignore")
+                while "\n" in line_buffer:
+                    line, line_buffer = line_buffer.split("\n", 1)
+                    _update_metrics_from_sse_line(line.strip(), metrics, request_start)
+            if line_buffer.strip():
+                _update_metrics_from_sse_line(line_buffer.strip(), metrics, request_start)
+        except (httpx.TimeoutException, httpx.TransportError):
+            failed = True
+            await breaker.record_failure()
+            raise
+        finally:
+            if not failed:
+                await breaker.record_success()
+            if metrics._finish_set:
+                metrics.finish_reasons = sorted(metrics._finish_set)
+            if metrics.output_tokens == 0 and metrics._output_chunks:
+                metrics.output_tokens = count_tokens(
+                    "".join(metrics._output_chunks), metrics.model_served
+                )
+            await response.aclose()
+
+    return response.status_code, _iter_sse()

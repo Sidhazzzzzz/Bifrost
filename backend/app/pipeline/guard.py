@@ -293,8 +293,8 @@ def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return any(ip in network for network in _BLOCKED_NETWORKS)
 
 
-async def validate_upstream_url(url: str) -> str:
-    """Validate custom upstream URL against SSRF rules. Raises ValueError if blocked."""
+async def resolve_and_validate_upstream_url(url: str) -> tuple[str, str]:
+    """Validate custom upstream URL and return (url, pinned_ip) to avoid DNS TOCTOU."""
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"}:
         raise ValueError(f"Unsupported upstream URL scheme: {parsed.scheme or '<empty>'}")
@@ -315,7 +315,7 @@ async def validate_upstream_url(url: str) -> str:
     if literal_ip is not None:
         if _is_blocked_ip(literal_ip):
             raise ValueError(f"Upstream IP {literal_ip} is blocked")
-        return url
+        return url, str(literal_ip)
 
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     loop = asyncio.get_running_loop()
@@ -327,10 +327,20 @@ async def validate_upstream_url(url: str) -> str:
     if not addr_info:
         raise ValueError(f"No DNS records found for upstream host: {hostname}")
 
+    pinned_ip: str | None = None
     for info in addr_info:
         raw_ip = info[4][0]
         ip_addr = ipaddress.ip_address(raw_ip)
         if _is_blocked_ip(ip_addr):
             raise ValueError(f"Upstream host {hostname} resolves to blocked IP {ip_addr}")
+        if pinned_ip is None:
+            pinned_ip = str(ip_addr)
 
-    return url
+    assert pinned_ip is not None
+    return url, pinned_ip
+
+
+async def validate_upstream_url(url: str) -> str:
+    """Validate custom upstream URL against SSRF rules. Raises ValueError if blocked."""
+    validated_url, _ = await resolve_and_validate_upstream_url(url)
+    return validated_url

@@ -16,6 +16,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from app.config import Settings
 from app.db.session import create_engine, create_session_factory, init_db
 from app.pipeline.guard import BodySizeLimitMiddleware
+from app.pipeline.upstream import CircuitBreakerRegistry, create_http_client
+from app.routes.proxy import BIFROST_EXPOSED_HEADERS
+from app.routes.proxy import router as proxy_router
 
 HEALTH_CHECK_TIMEOUT_SECONDS = 2.0
 _SENSITIVE_HEADER_KEYS = frozenset({"x-provider-key", "authorization"})
@@ -102,17 +105,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         app.state.db_engine = create_engine(cfg.DATABASE_URL)
         app.state.session_factory = create_session_factory(app.state.db_engine)
+        app.state.http_client = create_http_client()
+        app.state.circuit_breakers = CircuitBreakerRegistry()
         await init_db(app.state.db_engine, sandbox_mode=cfg.SANDBOX_MODE)
         logger.info("startup", env=cfg.ENV, sandbox_mode=cfg.SANDBOX_MODE)
         try:
             yield
         finally:
+            await app.state.http_client.aclose()
             await app.state.redis.aclose()
             await app.state.db_engine.dispose()
             logger.info("shutdown", env=cfg.ENV)
 
     app = FastAPI(title="Bifrost v2", version="2.0.0", lifespan=lifespan)
     app.state.settings = cfg
+    app.state.circuit_breakers = CircuitBreakerRegistry()
 
     app.add_middleware(BodySizeLimitMiddleware)
     app.add_middleware(
@@ -121,7 +128,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=BIFROST_EXPOSED_HEADERS,
     )
+
+    app.include_router(proxy_router)
 
     @app.get("/health/live")
     async def health_live() -> dict[str, str]:

@@ -1,0 +1,412 @@
+import json
+import socket
+from collections.abc import AsyncIterator
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import openai
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from app.config import Settings
+from app.db.models import DailyUsage, RequestLog
+from app.db.session import SANDBOX_TENANT_ID, create_engine, create_session_factory, init_db
+from app.main import create_app
+from app.pipeline.pricing import PRICING_REGISTRY, calculate_costs, count_tokens
+from app.pipeline.telemetry import TelemetryRecord, build_genai_attributes
+from app.pipeline.upstream import (
+    CircuitBreakerRegistry,
+    CircuitOpenError,
+    CircuitState,
+    _pin_url_to_ip,
+)
+
+EXPECTED_BIFROST_HEADERS = {
+    "x-bifrost-trace-id",
+    "x-bifrost-mode",
+    "x-bifrost-cache",
+    "x-bifrost-model-served",
+    "x-bifrost-tokens-saved",
+    "x-bifrost-cost-saved-usd",
+    "x-bifrost-overhead-ms",
+    "x-bifrost-redactions",
+}
+
+
+class _FakeClock:
+    def __init__(self, start: float = 0.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture
+async def proxy_env(tmp_path: Path) -> AsyncIterator[tuple]:
+    db_path = tmp_path / "proxy.db"
+    engine = create_engine(f"sqlite+aiosqlite:///{db_path}")
+    await init_db(engine, sandbox_mode=True)
+    session_factory: async_sessionmaker = create_session_factory(engine)
+
+    app = create_app(Settings(_env_file=None, ENV="test", SANDBOX_MODE=True))
+    app.state.db_engine = engine
+    app.state.session_factory = session_factory
+    redis_mock = AsyncMock()
+    redis_mock.eval.return_value = [1, 1, 0]
+    app.state.redis = redis_mock
+    # Keep sandbox streaming tests fast without changing production default (15ms).
+    app.state.sandbox_stream_delay_s = 0.0
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        yield app, client, session_factory
+
+    http_client = getattr(app.state, "http_client", None)
+    if http_client is not None:
+        await http_client.aclose()
+    await engine.dispose()
+
+
+def test_pricing_registry_and_costs() -> None:
+    expected = {
+        "gpt-4o",
+        "gpt-4o-mini",
+        "claude-3-5-sonnet",
+        "claude-3-5-haiku",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "sandbox-frontier",
+        "sandbox-fast",
+    }
+    assert expected.issubset(PRICING_REGISTRY.keys())
+    assert count_tokens("Hello Bifrost v2!", "gpt-4o") > 0
+
+    baseline, actual = calculate_costs("gpt-4o", "gpt-4o-mini", 1_000_000, 1_000_000, 100_000)
+    assert baseline == pytest.approx(3.50)
+    assert actual == pytest.approx(0.21)
+
+
+def test_pin_url_to_ip_preserves_host_and_port() -> None:
+    pinned, host, sni = _pin_url_to_ip(
+        "https://api.example.com/v1/chat/completions", "93.184.216.34"
+    )
+    assert pinned == "https://93.184.216.34/v1/chat/completions"
+    assert host == "api.example.com"
+    assert sni == "api.example.com"
+
+    pinned_v6, host_v6, sni_v6 = _pin_url_to_ip(
+        "http://api.example.com:8080/v1/chat/completions", "2606:2800:220:1:248:1893:25c8:1946"
+    )
+    assert pinned_v6 == "http://[2606:2800:220:1:248:1893:25c8:1946]:8080/v1/chat/completions"
+    assert host_v6 == "api.example.com:8080"
+    assert sni_v6 == "api.example.com"
+
+
+def test_genai_semantic_attributes() -> None:
+    attrs = build_genai_attributes(
+        TelemetryRecord(
+            trace_id="abc",
+            tenant_id="sandbox",
+            provider="openai",
+            model_requested="gpt-4o",
+            model_served="gpt-4o",
+            tokens_in_sent=42,
+            tokens_out=18,
+            finish_reasons=["stop"],
+        )
+    )
+    assert attrs == {
+        "gen_ai.system": "openai",
+        "gen_ai.request.model": "gpt-4o",
+        "gen_ai.response.model": "gpt-4o",
+        "gen_ai.usage.input_tokens": 42,
+        "gen_ai.usage.output_tokens": 18,
+        "gen_ai.response.finish_reasons": ["stop"],
+    }
+
+
+async def test_list_models(proxy_env: tuple) -> None:
+    _, client, _ = proxy_env
+    resp = await client.get("/v1/models")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["object"] == "list"
+    ids = {m["id"] for m in body["data"]}
+    assert {"gpt-4o", "gpt-4o-mini", "sandbox-frontier", "sandbox-fast"}.issubset(ids)
+
+
+async def test_sandbox_non_streaming_and_telemetry_persistence(proxy_env: tuple) -> None:
+    _, client, session_factory = proxy_env
+    payload = {
+        "model": "sandbox-frontier",
+        "messages": [{"role": "user", "content": "Summarize HTTP/2 multiplexing."}],
+    }
+    resp = await client.post("/v1/chat/completions", json=payload)
+    assert resp.status_code == 200
+    assert EXPECTED_BIFROST_HEADERS.issubset({k.lower() for k in resp.headers.keys()})
+    assert resp.headers["X-Bifrost-Mode"] == "sandbox"
+    assert resp.headers["X-Bifrost-Cache"] == "MISS"
+    assert resp.headers["X-Bifrost-Model-Served"] == "sandbox-frontier"
+    assert resp.headers["X-Bifrost-Tokens-Saved"] == "0"
+    assert resp.headers["X-Bifrost-Redactions"] == "0"
+
+    data = resp.json()
+    assert data["object"] == "chat.completion"
+    assert data["model"] == "sandbox-frontier"
+    assert data["choices"][0]["message"]["role"] == "assistant"
+    assert data["choices"][0]["finish_reason"] == "stop"
+    assert data["usage"]["total_tokens"] == (
+        data["usage"]["prompt_tokens"] + data["usage"]["completion_tokens"]
+    )
+
+    trace_id = resp.headers["X-Bifrost-Trace-Id"]
+    async with session_factory() as session:
+        log = await session.get(RequestLog, trace_id)
+        assert log is not None
+        assert log.tenant_id == SANDBOX_TENANT_ID
+        assert log.model_requested == "sandbox-frontier"
+        assert log.model_served == "sandbox-frontier"
+        assert log.cache_status == "MISS"
+        assert log.tokens_out == data["usage"]["completion_tokens"]
+
+        usage = (await session.execute(select(DailyUsage))).scalar_one()
+        assert usage.tenant_id == SANDBOX_TENANT_ID
+        assert usage.requests == 1
+        assert usage.cost_spent_usd > 0
+
+
+async def test_sandbox_streaming_sse_and_daily_usage_increment(proxy_env: tuple) -> None:
+    _, client, session_factory = proxy_env
+    # First non-streaming call to verify atomic DailyUsage increment.
+    r1 = await client.post(
+        "/v1/chat/completions",
+        json={"model": "sandbox-fast", "messages": [{"role": "user", "content": "Hello"}]},
+    )
+    assert r1.status_code == 200
+
+    chunks: list[dict] = []
+    saw_done = False
+    async with client.stream(
+        "POST",
+        "/v1/chat/completions",
+        json={
+            "model": "sandbox-fast",
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "messages": [{"role": "user", "content": "Stream a short response"}],
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        assert "text/event-stream" in resp.headers["content-type"]
+        assert EXPECTED_BIFROST_HEADERS.issubset({k.lower() for k in resp.headers.keys()})
+        assert resp.headers["X-Bifrost-Mode"] == "sandbox"
+        assert resp.headers["X-Bifrost-Model-Served"] == "sandbox-fast"
+
+        async for line in resp.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            raw = line[5:].strip()
+            if raw == "[DONE]":
+                saw_done = True
+                break
+            chunks.append(json.loads(raw))
+
+    assert saw_done is True
+    assert len(chunks) >= 3
+    assert chunks[0]["object"] == "chat.completion.chunk"
+    assert chunks[0]["choices"][0]["delta"]["role"] == "assistant"
+    text_out = "".join(
+        c["choices"][0]["delta"].get("content", "") for c in chunks if c.get("choices")
+    )
+    assert "Bifrost Sandbox sandbox-fast" in text_out
+    assert any(c.get("usage") for c in chunks)
+
+    async with session_factory() as session:
+        logs = (await session.execute(select(RequestLog))).scalars().all()
+        assert len(logs) == 2
+        usage = (await session.execute(select(DailyUsage))).scalar_one()
+        assert usage.requests == 2
+
+
+async def test_openai_sdk_compatibility(proxy_env: tuple) -> None:
+    app, _, _ = proxy_env
+    sdk_http = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    )
+    sdk_client = openai.AsyncOpenAI(
+        api_key="bf_sandbox",
+        base_url="http://test/v1",
+        http_client=sdk_http,
+    )
+    try:
+        completion = await sdk_client.chat.completions.create(
+            model="sandbox-frontier",
+            messages=[{"role": "user", "content": "Ping via OpenAI SDK"}],
+        )
+        assert completion.model == "sandbox-frontier"
+        assert completion.choices[0].message.content
+
+        stream = await sdk_client.chat.completions.create(
+            model="sandbox-fast",
+            messages=[{"role": "user", "content": "Stream via OpenAI SDK"}],
+            stream=True,
+        )
+        pieces = []
+        async for chunk in stream:
+            if chunk.choices and chunk.choices[0].delta.content:
+                pieces.append(chunk.choices[0].delta.content)
+        assert "sandbox-fast" in "".join(pieces)
+    finally:
+        await sdk_client.close()
+
+
+async def test_live_byok_redacts_pii_before_upstream_and_pins_ip(proxy_env: tuple) -> None:
+    app, client, _ = proxy_env
+    captured: dict = {}
+
+    def _mock_upstream(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["headers"] = dict(request.headers)
+        captured["extensions"] = dict(request.extensions)
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-live-1",
+                "object": "chat.completion",
+                "created": 1735689600,
+                "model": "gpt-4o",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Done."},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 2, "total_tokens": 22},
+            },
+        )
+
+    app.state.http_client = httpx.AsyncClient(transport=httpx.MockTransport(_mock_upstream))
+    fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+    secret_email = "alice@example.com"
+    secret_key = "sk-proj-1234567890abcdefghijklmnop"
+
+    with patch("asyncio.BaseEventLoop.getaddrinfo", new=AsyncMock(return_value=fake_addrinfo)):
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers={
+                "X-Provider-Key": "provider-secret-key",
+                "X-Upstream-URL": "https://api.example.com/v1",
+            },
+            json={
+                "model": "gpt-4o",
+                "messages": [
+                    {"role": "user", "content": f"Email {secret_email} key {secret_key}"}
+                ],
+            },
+        )
+
+    assert resp.status_code == 200
+    assert resp.headers["X-Bifrost-Mode"] == "live"
+    assert resp.headers["X-Bifrost-Redactions"] == "2"
+
+    sent_content = captured["body"]["messages"][0]["content"]
+    assert secret_email not in sent_content
+    assert secret_key not in sent_content
+    assert "[REDACTED_EMAIL]" in sent_content
+    assert "[REDACTED_API_KEY]" in sent_content
+
+    assert captured["url"] == "https://93.184.216.34/v1/chat/completions"
+    assert captured["headers"]["host"] == "api.example.com"
+    assert captured["extensions"]["sni_hostname"] == "api.example.com"
+    assert captured["headers"]["authorization"] == "Bearer provider-secret-key"
+    assert "x-provider-key" not in captured["headers"]
+
+
+async def test_live_byok_ssrf_rejected(proxy_env: tuple) -> None:
+    app, client, _ = proxy_env
+    called = False
+
+    def _never_called(_request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return httpx.Response(200, json={})
+
+    app.state.http_client = httpx.AsyncClient(transport=httpx.MockTransport(_never_called))
+    for bad_url in ("http://169.254.169.254/latest/meta-data/", "http://127.0.0.1:8080/v1"):
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers={"X-Provider-Key": "provider-key", "X-Upstream-URL": bad_url},
+            json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == 400
+    assert called is False
+
+
+async def test_circuit_breaker_opens_falls_back_and_recovers(proxy_env: tuple) -> None:
+    clock = _FakeClock()
+    registry = CircuitBreakerRegistry(
+        failure_threshold=5,
+        cooldown_seconds=30.0,
+        clock=clock,
+    )
+    breaker = registry.get("openai")
+
+    for _ in range(4):
+        assert await breaker.before_request() is True
+        await breaker.record_failure()
+        assert breaker.state == CircuitState.CLOSED
+
+    assert await breaker.before_request() is True
+    await breaker.record_failure()
+    assert breaker.state == CircuitState.OPEN
+
+    with pytest.raises(CircuitOpenError):
+        await registry.acquire_target("openai", "gpt-4o")
+
+    # Fallback target succeeds while primary is open.
+    fb_provider, fb_model, fb_breaker = await registry.acquire_target(
+        "openai", "gpt-4o", extra_fallbacks=[("anthropic", "claude-3-5-haiku")]
+    )
+    assert (fb_provider, fb_model) == ("anthropic", "claude-3-5-haiku")
+    await fb_breaker.record_success()
+
+    # Cooldown elapses -> HALF_OPEN -> success closes breaker.
+    clock.advance(30.0)
+    assert await breaker.before_request() is True
+    assert breaker.state == CircuitState.HALF_OPEN
+    await breaker.record_success()
+    assert breaker.state == CircuitState.CLOSED
+
+    # Verify HTTP 503 via proxy route after 5 consecutive upstream 500s.
+    app, client, _ = proxy_env
+    app.state.circuit_breakers = CircuitBreakerRegistry(
+        failure_threshold=5, cooldown_seconds=30.0, clock=clock
+    )
+    app.state.http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(500, text="boom"))
+    )
+    for _ in range(5):
+        r = await client.post(
+            "/v1/chat/completions",
+            headers={"X-Provider-Key": "provider-key"},
+            json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r.status_code == 500
+
+    open_resp = await client.post(
+        "/v1/chat/completions",
+        headers={"X-Provider-Key": "provider-key"},
+        json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert open_resp.status_code == 503
+    assert "Retry-After" in open_resp.headers
