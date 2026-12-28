@@ -1,0 +1,336 @@
+import asyncio
+import ipaddress
+import json
+import math
+import secrets
+import socket
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from urllib.parse import urlparse
+
+import redis.asyncio as redis
+import structlog
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from app.db.models import ApiKey, DailyUsage, Tenant, hash_api_key
+from app.db.session import DEFAULT_DAILY_BUDGET_USD, SANDBOX_TENANT_ID
+
+MAX_BODY_SIZE_BYTES = 2 * 1024 * 1024
+DEFAULT_RPM_WINDOW_SECONDS = 60
+SANDBOX_TOKEN = "bf_sandbox"
+DEFAULT_SANDBOX_RPM = 60
+
+_BLOCKED_NETWORKS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+# Atomic sliding-window RPM limiter returning {allowed (0|1), count, retry_after_s}.
+_SLIDING_WINDOW_LUA = """
+local key = KEYS[1]
+local now_ms = tonumber(ARGV[1])
+local window_ms = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local member = ARGV[4]
+
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now_ms - window_ms)
+local count = redis.call('ZCARD', key)
+if count >= limit then
+    local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+    local retry_after_ms = window_ms
+    if #oldest >= 2 then
+        retry_after_ms = math.max(1000, window_ms - (now_ms - tonumber(oldest[2])))
+    end
+    return {0, count, math.ceil(retry_after_ms / 1000)}
+end
+redis.call('ZADD', key, now_ms, member)
+redis.call('PEXPIRE', key, window_ms + 1000)
+return {1, count + 1, 0}
+"""
+
+logger = structlog.get_logger("bifrost.guard")
+
+
+@dataclass(frozen=True)
+class AuthContext:
+    tenant_id: str
+    key_id: str | None
+    rpm_limit: int
+    daily_budget_usd: float
+    is_sandbox: bool = False
+
+
+class BodySizeLimitMiddleware:
+    """Pure ASGI middleware rejecting requests whose body exceeds max_bytes with 413."""
+
+    def __init__(self, app: ASGIApp, max_bytes: int = MAX_BODY_SIZE_BYTES) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    @staticmethod
+    async def _send_json(send: Send, status: int, detail: str) -> None:
+        payload = json.dumps({"detail": detail}).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": payload})
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        cl_values = [
+            value for name, value in scope.get("headers", []) if name == b"content-length"
+        ]
+        if cl_values:
+            try:
+                parsed_lengths = {int(value) for value in cl_values}
+            except ValueError:
+                await self._send_json(send, 400, "Invalid Content-Length header")
+                return
+            if len(parsed_lengths) != 1:
+                await self._send_json(send, 400, "Conflicting Content-Length headers")
+                return
+            content_length = next(iter(parsed_lengths))
+            if content_length < 0:
+                await self._send_json(send, 400, "Invalid Content-Length header")
+                return
+            if content_length > self.max_bytes:
+                await self._send_json(send, 413, "Request body exceeds maximum size of 2 MB")
+                return
+
+        if scope.get("method") not in {"POST", "PUT", "PATCH"}:
+            await self.app(scope, receive, send)
+            return
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            total += len(chunk)
+            if total > self.max_bytes:
+                await self._send_json(send, 413, "Request body exceeds maximum size of 2 MB")
+                return
+            chunks.append(chunk)
+            if not message.get("more_body", False):
+                break
+
+        body = b"".join(chunks)
+        sent = False
+
+        async def replay_receive() -> Message:
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+
+async def _sandbox_context(
+    session: AsyncSession,
+    *,
+    rpm_limit: int,
+    default_budget_usd: float,
+) -> AuthContext:
+    tenant = await session.get(Tenant, SANDBOX_TENANT_ID)
+    budget = tenant.daily_budget_usd if tenant is not None else default_budget_usd
+    return AuthContext(
+        tenant_id=SANDBOX_TENANT_ID,
+        key_id=None,
+        rpm_limit=rpm_limit,
+        daily_budget_usd=budget,
+        is_sandbox=True,
+    )
+
+
+async def authenticate_api_key(
+    authorization: str | None,
+    *,
+    session: AsyncSession,
+    sandbox_mode: bool,
+    default_sandbox_rpm: int = DEFAULT_SANDBOX_RPM,
+    default_sandbox_budget_usd: float = DEFAULT_DAILY_BUDGET_USD,
+) -> AuthContext:
+    """Validate Bearer virtual API key against SHA-256 key_hash in DB."""
+    if not authorization or not authorization.strip():
+        if sandbox_mode:
+            return await _sandbox_context(
+                session,
+                rpm_limit=default_sandbox_rpm,
+                default_budget_usd=default_sandbox_budget_usd,
+            )
+        raise HTTPException(status_code=401, detail="Missing API key")
+
+    parts = authorization.strip().split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        raise HTTPException(status_code=401, detail="Invalid authorization header")
+
+    raw_token = parts[1].strip()
+    if raw_token == SANDBOX_TOKEN:
+        if sandbox_mode:
+            return await _sandbox_context(
+                session,
+                rpm_limit=default_sandbox_rpm,
+                default_budget_usd=default_sandbox_budget_usd,
+            )
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+    if not raw_token.startswith("bf_live_"):
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+    key_hash = hash_api_key(raw_token)
+    result = await session.execute(select(ApiKey).where(ApiKey.key_hash == key_hash))
+    api_key = result.scalar_one_or_none()
+    if api_key is None:
+        raise HTTPException(status_code=401, detail="Invalid API key")
+    if api_key.revoked_at is not None:
+        raise HTTPException(status_code=401, detail="API key has been revoked")
+
+    return AuthContext(
+        tenant_id=api_key.tenant_id,
+        key_id=api_key.id,
+        rpm_limit=api_key.rpm_limit,
+        daily_budget_usd=api_key.daily_budget_usd,
+        is_sandbox=False,
+    )
+
+
+async def check_rate_limit(
+    redis_client: redis.Redis | None,
+    auth: AuthContext,
+    *,
+    window_seconds: int = DEFAULT_RPM_WINDOW_SECONDS,
+) -> None:
+    """Enforce atomic Redis sliding-window RPM limit; fail open if Redis is unavailable."""
+    scope = f"key:{auth.key_id}" if auth.key_id else f"tenant:{auth.tenant_id}"
+    if redis_client is None:
+        logger.warning("rate_limit_fail_open", scope=scope, reason="redis_unconfigured")
+        return
+
+    now_ms = int(time.time() * 1000)
+    window_ms = window_seconds * 1000
+    member = f"{now_ms}:{secrets.token_hex(4)}"
+    rate_key = f"bf:rl:{scope}"
+
+    try:
+        res = await redis_client.eval(
+            _SLIDING_WINDOW_LUA,
+            1,
+            rate_key,
+            now_ms,
+            window_ms,
+            auth.rpm_limit,
+            member,
+        )
+        allowed = int(res[0])
+        retry_after = int(res[2]) if len(res) >= 3 else window_seconds
+    except Exception as exc:
+        logger.warning("rate_limit_fail_open", scope=scope, error=str(exc))
+        return
+
+    if allowed == 0:
+        raise HTTPException(
+            status_code=429,
+            detail="Rate limit exceeded",
+            headers={"Retry-After": str(max(1, retry_after))},
+        )
+
+
+async def check_daily_budget(
+    session: AsyncSession,
+    auth: AuthContext,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Reject requests with 429 when tenant daily spend has reached the budget cap."""
+    current = now or datetime.now(UTC)
+    today = current.date().isoformat()
+    usage = await session.get(DailyUsage, (auth.tenant_id, today))
+    if usage is not None and usage.cost_spent_usd >= auth.daily_budget_usd:
+        next_midnight = datetime(
+            current.year, current.month, current.day, tzinfo=UTC
+        ) + timedelta(days=1)
+        retry_after = max(1, math.ceil((next_midnight - current).total_seconds()))
+        raise HTTPException(
+            status_code=429,
+            detail=f"Daily budget limit of ${auth.daily_budget_usd:.2f} USD exceeded",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback or ip.is_link_local or ip.is_private or ip.is_unspecified:
+        return True
+    if ip.is_multicast or ip.is_reserved:
+        return True
+    return any(ip in network for network in _BLOCKED_NETWORKS)
+
+
+async def validate_upstream_url(url: str) -> str:
+    """Validate custom upstream URL against SSRF rules. Raises ValueError if blocked."""
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported upstream URL scheme: {parsed.scheme or '<empty>'}")
+
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError("Upstream URL must include a valid hostname")
+
+    normalized = hostname.lower().rstrip(".")
+    if normalized == "localhost" or normalized.endswith(".localhost"):
+        raise ValueError("Upstream host localhost is blocked")
+
+    try:
+        literal_ip = ipaddress.ip_address(normalized)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        if _is_blocked_ip(literal_ip):
+            raise ValueError(f"Upstream IP {literal_ip} is blocked")
+        return url
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    loop = asyncio.get_running_loop()
+    try:
+        addr_info = await loop.getaddrinfo(normalized, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Unable to resolve upstream host: {hostname}") from exc
+
+    if not addr_info:
+        raise ValueError(f"No DNS records found for upstream host: {hostname}")
+
+    for info in addr_info:
+        raw_ip = info[4][0]
+        ip_addr = ipaddress.ip_address(raw_ip)
+        if _is_blocked_ip(ip_addr):
+            raise ValueError(f"Upstream host {hostname} resolves to blocked IP {ip_addr}")
+
+    return url

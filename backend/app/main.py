@@ -1,8 +1,9 @@
 import asyncio
 import logging
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, MutableMapping
 from contextlib import asynccontextmanager
+from typing import Any
 
 import redis.asyncio as redis
 import structlog
@@ -10,11 +11,34 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.config import Settings
+from app.db.session import create_engine, create_session_factory, init_db
+from app.pipeline.guard import BodySizeLimitMiddleware
 
 HEALTH_CHECK_TIMEOUT_SECONDS = 2.0
+_SENSITIVE_HEADER_KEYS = frozenset({"x-provider-key", "authorization"})
+
+
+def _scrub_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            k: "[REDACTED]" if str(k).lower() in _SENSITIVE_HEADER_KEYS else _scrub_value(v)
+            for k, v in value.items()
+        }
+    return value
+
+
+def _scrub_sensitive_headers(
+    _logger: Any, _method_name: str, event_dict: MutableMapping[str, Any]
+) -> MutableMapping[str, Any]:
+    for key in list(event_dict.keys()):
+        if key.lower() in _SENSITIVE_HEADER_KEYS:
+            event_dict[key] = "[REDACTED]"
+        elif isinstance(event_dict[key], dict):
+            event_dict[key] = _scrub_value(event_dict[key])
+    return event_dict
 
 
 def configure_logging(log_level: str) -> None:
@@ -25,6 +49,7 @@ def configure_logging(log_level: str) -> None:
             structlog.contextvars.merge_contextvars,
             structlog.stdlib.add_log_level,
             structlog.processors.TimeStamper(fmt="iso", utc=True),
+            _scrub_sensitive_headers,
             structlog.processors.StackInfoRenderer(),
             structlog.processors.format_exc_info,
             structlog.processors.JSONRenderer(),
@@ -75,7 +100,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             socket_timeout=HEALTH_CHECK_TIMEOUT_SECONDS,
             decode_responses=True,
         )
-        app.state.db_engine = create_async_engine(cfg.DATABASE_URL, pool_pre_ping=True)
+        app.state.db_engine = create_engine(cfg.DATABASE_URL)
+        app.state.session_factory = create_session_factory(app.state.db_engine)
+        await init_db(app.state.db_engine, sandbox_mode=cfg.SANDBOX_MODE)
         logger.info("startup", env=cfg.ENV, sandbox_mode=cfg.SANDBOX_MODE)
         try:
             yield
@@ -87,6 +114,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="Bifrost v2", version="2.0.0", lifespan=lifespan)
     app.state.settings = cfg
 
+    app.add_middleware(BodySizeLimitMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.CORS_ORIGINS,

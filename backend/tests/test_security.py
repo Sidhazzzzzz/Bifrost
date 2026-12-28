@@ -1,0 +1,337 @@
+import re
+import socket
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import pytest
+from fastapi import HTTPException
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.config import Settings
+from app.db.models import (
+    ApiKey,
+    DailyUsage,
+    Tenant,
+    generate_virtual_key,
+    hash_api_key,
+)
+from app.db.session import (
+    SANDBOX_TENANT_ID,
+    create_engine,
+    create_session_factory,
+    init_db,
+)
+from app.main import _scrub_sensitive_headers, create_app
+from app.pipeline.guard import (
+    MAX_BODY_SIZE_BYTES,
+    AuthContext,
+    authenticate_api_key,
+    check_daily_budget,
+    check_rate_limit,
+    validate_upstream_url,
+)
+from app.pipeline.redactor import (
+    REDACTED_API_KEY,
+    REDACTED_CARD,
+    REDACTED_EMAIL,
+    REDACTED_JWT,
+    REDACTED_PHONE,
+    redact_text,
+)
+
+
+@pytest.fixture
+async def db_session(tmp_path: Path) -> AsyncIterator[AsyncSession]:
+    db_path = tmp_path / "test.db"
+    engine = create_engine(f"sqlite+aiosqlite:///{db_path}")
+    await init_db(engine, sandbox_mode=True)
+    factory: async_sessionmaker[AsyncSession] = create_session_factory(engine)
+    async with factory() as session:
+        yield session
+    await engine.dispose()
+
+
+async def test_sqlite_wal_and_sandbox_seed(tmp_path: Path) -> None:
+    db_path = tmp_path / "wal.db"
+    engine = create_engine(f"sqlite+aiosqlite:///{db_path}")
+    await init_db(engine, sandbox_mode=True)
+    # Idempotent re-init must not fail or duplicate sandbox tenant.
+    await init_db(engine, sandbox_mode=True)
+
+    async with engine.connect() as conn:
+        mode = (await conn.execute(text("PRAGMA journal_mode"))).scalar_one()
+    assert str(mode).lower() == "wal"
+
+    factory = create_session_factory(engine)
+    async with factory() as session:
+        tenants = (await session.execute(select(Tenant))).scalars().all()
+    assert [t.id for t in tenants] == [SANDBOX_TENANT_ID]
+    await engine.dispose()
+
+
+async def test_virtual_key_generation_and_auth(db_session: AsyncSession) -> None:
+    tenant = Tenant(name="Acme Corp", daily_budget_usd=10.0)
+    db_session.add(tenant)
+    await db_session.flush()
+
+    raw_key, key_prefix, key_hash = generate_virtual_key()
+    assert re.fullmatch(r"bf_live_[0-9a-f]{8}_[0-9a-f]{32}", raw_key)
+    assert raw_key.startswith(key_prefix)
+    assert key_hash == hash_api_key(raw_key)
+    assert raw_key != key_hash
+
+    api_key = ApiKey(
+        tenant_id=tenant.id,
+        key_prefix=key_prefix,
+        key_hash=key_hash,
+        rpm_limit=30,
+        daily_budget_usd=7.5,
+    )
+    db_session.add(api_key)
+    await db_session.commit()
+
+    # Confirm the raw key is never stored in any column of ApiKey.
+    stored = await db_session.get(ApiKey, api_key.id)
+    assert stored is not None
+    assert stored.key_hash == key_hash
+    assert raw_key not in {stored.id, stored.tenant_id, stored.key_prefix, stored.key_hash}
+
+    auth = await authenticate_api_key(
+        f"Bearer {raw_key}", session=db_session, sandbox_mode=False
+    )
+    assert auth.tenant_id == tenant.id
+    assert auth.key_id == api_key.id
+    assert auth.rpm_limit == 30
+    assert auth.daily_budget_usd == 7.5
+    assert auth.is_sandbox is False
+
+
+async def test_revoked_and_unknown_key_rejected(db_session: AsyncSession) -> None:
+    tenant = Tenant(name="Revoked Co")
+    db_session.add(tenant)
+    await db_session.flush()
+
+    raw_key, key_prefix, key_hash = generate_virtual_key()
+    db_session.add(
+        ApiKey(
+            tenant_id=tenant.id,
+            key_prefix=key_prefix,
+            key_hash=key_hash,
+            revoked_at=datetime.now(UTC),
+        )
+    )
+    await db_session.commit()
+
+    with pytest.raises(HTTPException) as exc:
+        await authenticate_api_key(f"Bearer {raw_key}", session=db_session, sandbox_mode=True)
+    assert exc.value.status_code == 401
+
+    unknown_key, _, _ = generate_virtual_key()
+    with pytest.raises(HTTPException) as exc:
+        await authenticate_api_key(
+            f"Bearer {unknown_key}", session=db_session, sandbox_mode=True
+        )
+    assert exc.value.status_code == 401
+
+    with pytest.raises(HTTPException) as exc:
+        await authenticate_api_key(None, session=db_session, sandbox_mode=False)
+    assert exc.value.status_code == 401
+
+    with pytest.raises(HTTPException) as exc:
+        await authenticate_api_key("Bearer bf_sandbox", session=db_session, sandbox_mode=False)
+    assert exc.value.status_code == 401
+
+
+async def test_sandbox_auth_resolution(db_session: AsyncSession) -> None:
+    auth_empty = await authenticate_api_key(None, session=db_session, sandbox_mode=True)
+    auth_token = await authenticate_api_key(
+        "Bearer bf_sandbox", session=db_session, sandbox_mode=True
+    )
+    assert auth_empty.tenant_id == SANDBOX_TENANT_ID
+    assert auth_empty.is_sandbox is True
+    assert auth_token.tenant_id == SANDBOX_TENANT_ID
+    assert auth_token.is_sandbox is True
+
+
+async def test_body_size_limit_content_length_and_streamed() -> None:
+    app = create_app(Settings(_env_file=None, ENV="test"))
+    oversized = b"x" * (MAX_BODY_SIZE_BYTES + 1)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        resp_cl = await client.post("/health/live", content=oversized)
+        assert resp_cl.status_code == 413
+
+        async def _stream() -> AsyncIterator[bytes]:
+            chunk = b"y" * (512 * 1024)
+            for _ in range(5):
+                yield chunk
+
+        resp_stream = await client.post("/health/live", content=_stream())
+        assert resp_stream.status_code == 413
+
+        resp_ok = await client.get("/health/live")
+        assert resp_ok.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "blocked_url",
+    [
+        "http://127.0.0.1:8080/v1/chat/completions",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/v1/models",
+        "http://172.16.0.1/api",
+        "http://192.168.1.10/api",
+        "http://[::1]:8000/",
+        "http://[fe80::1]/",
+        "http://localhost:11434/api/chat",
+        "file:///etc/passwd",
+        "ftp://example.com/model",
+    ],
+)
+async def test_ssrf_blocks_unsafe_urls(blocked_url: str) -> None:
+    with pytest.raises(ValueError):
+        await validate_upstream_url(blocked_url)
+
+
+async def test_ssrf_allows_public_ip_and_resolved_host() -> None:
+    public_url = "https://93.184.216.34/v1/chat/completions"
+    assert await validate_upstream_url(public_url) == public_url
+
+    fake_addrinfo = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+    ]
+    with patch("asyncio.BaseEventLoop.getaddrinfo", new=AsyncMock(return_value=fake_addrinfo)):
+        assert (
+            await validate_upstream_url("https://api.example.com/v1/chat/completions")
+            == "https://api.example.com/v1/chat/completions"
+        )
+
+
+async def test_ssrf_blocks_dns_rebinding_to_private_ip() -> None:
+    private_addrinfo = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80)),
+    ]
+    with patch("asyncio.BaseEventLoop.getaddrinfo", new=AsyncMock(return_value=private_addrinfo)):
+        with pytest.raises(ValueError):
+            await validate_upstream_url("https://evil.example.com/v1/chat/completions")
+
+
+def test_redactor_scrubs_all_patterns() -> None:
+    openai_key = "sk-proj-1234567890abcdefghijklmnop"
+    anthropic_key = "sk-ant-api03-1234567890abcdefghijklmnop"
+    bifrost_key, _, _ = generate_virtual_key()
+    aws_key = "AKIAIOSFODNN7EXAMPLE"
+    aws_secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    jwt = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ."
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    email = "alice@example.com"
+    phone = "+1-555-234-5678"
+    valid_card = "4532-0151-1283-0366"
+    invalid_card = "4532-0151-1283-0367"
+
+    sample = (
+        f"openai={openai_key} anthropic={anthropic_key} bifrost={bifrost_key} "
+        f"aws={aws_key} aws_secret_access_key={aws_secret} jwt={jwt} "
+        f"email={email} phone={phone} card={valid_card} not_card={invalid_card}"
+    )
+
+    res = redact_text(sample)
+
+    for secret in (openai_key, anthropic_key, bifrost_key, aws_key, aws_secret, jwt):
+        assert secret not in res.redacted_text
+    assert email not in res.redacted_text
+    assert phone not in res.redacted_text
+    assert valid_card not in res.redacted_text
+    # Non-Luhn number must remain untouched.
+    assert invalid_card in res.redacted_text
+
+    assert REDACTED_API_KEY in res.redacted_text
+    assert REDACTED_JWT in res.redacted_text
+    assert REDACTED_EMAIL in res.redacted_text
+    assert REDACTED_PHONE in res.redacted_text
+    assert REDACTED_CARD in res.redacted_text
+    assert res.count == 9
+    assert set(res.tags) == {"API_KEY", "JWT", "EMAIL", "PHONE", "CARD"}
+
+
+def test_structlog_processor_scrubs_provider_key_header() -> None:
+    event = {
+        "event": "upstream_request",
+        "X-Provider-Key": "sk-secret-value",
+        "headers": {"x-provider-key": "sk-secret-nested", "Authorization": "Bearer bf_live_123"},
+    }
+    scrubbed = _scrub_sensitive_headers(None, "info", event)
+    assert scrubbed["X-Provider-Key"] == "[REDACTED]"
+    assert scrubbed["headers"]["x-provider-key"] == "[REDACTED]"
+    assert scrubbed["headers"]["Authorization"] == "[REDACTED]"
+
+
+async def test_rate_limit_enforced_and_fails_open() -> None:
+    auth = AuthContext(
+        tenant_id="t1", key_id="k1", rpm_limit=2, daily_budget_usd=5.0, is_sandbox=False
+    )
+
+    redis_ok = AsyncMock()
+    redis_ok.eval.return_value = [1, 1, 0]
+    await check_rate_limit(redis_ok, auth)
+
+    redis_blocked = AsyncMock()
+    redis_blocked.eval.return_value = [0, 2, 17]
+    with pytest.raises(HTTPException) as exc:
+        await check_rate_limit(redis_blocked, auth)
+    assert exc.value.status_code == 429
+    assert exc.value.headers["Retry-After"] == "17"
+
+    # Redis unreachable must fail open, never 500.
+    redis_down = AsyncMock()
+    redis_down.eval.side_effect = ConnectionError("redis down")
+    await check_rate_limit(redis_down, auth)
+    await check_rate_limit(None, auth)
+
+
+async def test_daily_budget_cap_enforced(db_session: AsyncSession) -> None:
+    tenant = Tenant(name="Budget Co", daily_budget_usd=1.0)
+    db_session.add(tenant)
+    await db_session.flush()
+
+    auth = AuthContext(
+        tenant_id=tenant.id, key_id="k1", rpm_limit=60, daily_budget_usd=1.0, is_sandbox=False
+    )
+    now = datetime(2026, 12, 28, 12, 0, 0, tzinfo=UTC)
+
+    # Under budget -> allowed.
+    db_session.add(
+        DailyUsage(
+            tenant_id=tenant.id,
+            date="2026-12-28",
+            requests=10,
+            cache_hits=2,
+            tokens_saved=500,
+            cost_saved_usd=0.2,
+            cost_spent_usd=0.5,
+        )
+    )
+    await db_session.commit()
+    await check_daily_budget(db_session, auth, now=now)
+
+    # At budget cap -> 429 with Retry-After and budget message.
+    usage = await db_session.get(DailyUsage, (tenant.id, "2026-12-28"))
+    assert usage is not None
+    usage.cost_spent_usd = 1.0
+    await db_session.commit()
+
+    with pytest.raises(HTTPException) as exc:
+        await check_daily_budget(db_session, auth, now=now)
+    assert exc.value.status_code == 429
+    assert "budget" in exc.value.detail.lower()
+    assert int(exc.value.headers["Retry-After"]) == 12 * 3600
