@@ -88,7 +88,7 @@ For Live BYOK mode, pass your own provider key via `extra_headers={"X-Provider-K
 ## Repository Layout
 
 - `backend/` — FastAPI gateway, pipeline (`guard`, `redactor`, `embedder`, `cache`, `compressor`, `router`, `upstream`, `telemetry`), SQLAlchemy models, ONNX training script (`ml/`), benchmark (`benchmarks/`), and 68+ pytest tests.
-- `frontend/` — React 19 + TypeScript + Vite + Tailwind + `motion/react` + Recharts observability console (`Overview`, `Playground`, `Traces`, `Virtual Keys`).
+- `frontend/` — React 18 + TypeScript + Vite + Tailwind + `motion/react` + Recharts observability console (`Overview`, `Playground`, `Traces`, `Virtual Keys`).
 - `render.yaml` — Render Docker Blueprint for the backend service.
 - `docker-compose.yml` — Local multi-service stack (`backend`, `postgres:16-alpine`, `redis:7-alpine`).
 

@@ -499,7 +499,7 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
 
       {/* Bottom Split: Routing Breakdown + ONNX Router Operational Specs */}
       <section className="grid grid-cols-1 divide-y divide-hairline lg:grid-cols-2 lg:divide-x lg:divide-y-0">
-        <div data-tour="overview-router" className="px-5 py-5 lg:px-7">
+        <div className="px-5 py-5 lg:px-7">
           <div className="mb-4 flex items-center justify-between gap-2">
             <h2 className="text-[13px] font-semibold text-ink">Routing Breakdown</h2>
             <span className="font-mono text-[11px] text-amber-600 dark:text-amber-400">

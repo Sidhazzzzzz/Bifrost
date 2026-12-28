@@ -244,6 +244,7 @@ export function App() {
                 )}
                 {route.tab === "playground" && (
                   <PlaygroundPage
+                    key={`playground-${workspace.tenantId}`}
                     model={model}
                     onModelChange={setModel}
                     profile={profile}

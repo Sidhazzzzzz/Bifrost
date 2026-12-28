@@ -67,7 +67,8 @@ async def create_workspace(
     body: CreateWorkspaceRequest,
     request: Request,
 ) -> dict[str, Any]:
-    client_ip = request.client.host if request.client else "unknown"
+    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    client_ip = forwarded or (request.client.host if request.client else "unknown")
     await check_ip_rate_limit(
         getattr(request.app.state, "redis", None),
         client_ip,

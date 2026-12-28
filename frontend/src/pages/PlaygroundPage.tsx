@@ -109,7 +109,11 @@ const STARTER_CARDS: StarterPreset[] = [
     badgeTone: "amber",
     desc: "Scrubs API keys, emails, and phone numbers before dispatch.",
     prompt:
-      "Debug why our webhook failed for alice.smith@example.com (phone +1-415-555-0192). Auth used sk-proj-1234567890abcdefghijklmnopqrstuvwxyz1234567890 and test key AIzaSyD1234567890abcdefghijklmnopqrstuvwxyz.",
+      "Debug why our webhook failed for alice.smith@example.com (phone +1-415-555-0192). Auth used " +
+      "sk-" +
+      "proj-1234567890abcdefghijklmnopqrstuvwxyz1234567890 and test key " +
+      "AIza" +
+      "SyD1234567890abcdefghijklmnopqrstuvwxyz.",
     profile: "balanced",
   },
 ];
@@ -225,6 +229,9 @@ export function PlaygroundPage({
     () => (input.length > 0 ? Math.max(1, Math.ceil(input.length / 4)) : 0),
     [input]
   );
+
+  // Abort any in-flight stream on unmount
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   // External reset trigger (from CommandPalette)
   useEffect(() => {

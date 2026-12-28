@@ -341,6 +341,9 @@ async def chat_completions(
         if body.stream:
             m = StreamMetrics(model_served=model_served, input_tokens=comp.tokens_in_sent)
             delay_s = getattr(request.app.state, "sandbox_stream_delay_s", 0.015)
+            cb, ca = calculate_costs(
+                body.model, model_served, tokens_in_orig, comp.tokens_in_sent, 0
+            )
             return StreamingResponse(
                 stream_sandbox_completion(
                     comp.messages, model_served, m, request_start=req_start,
@@ -348,7 +351,7 @@ async def chat_completions(
                 ),
                 media_type="text/event-stream",
                 headers=_headers(ctx, model=model_served, saved_tok=comp.tokens_saved,
-                                 saved_usd=0.0, stream=True),
+                                 saved_usd=max(0.0, cb - ca), stream=True),
                 background=_stream_bg(ctx, req_start=req_start, upstream_start=t0,
                                       provider=provider, status_code=200, metrics=m),
             )
@@ -403,8 +406,14 @@ async def chat_completions(
             )
         except UpstreamError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-        hdr = _headers(ctx, model=model_served, saved_tok=comp.tokens_saved, saved_usd=0.0,
-                       stream=not isinstance(out, dict))
+        stream_saved_usd = 0.0
+        if status_code < 400:
+            cb, ca = calculate_costs(
+                body.model, model_served, tokens_in_orig, comp.tokens_in_sent, 0
+            )
+            stream_saved_usd = max(0.0, cb - ca)
+        hdr = _headers(ctx, model=model_served, saved_tok=comp.tokens_saved,
+                       saved_usd=stream_saved_usd, stream=not isinstance(out, dict))
         if isinstance(out, dict):
             return JSONResponse(status_code=status_code, content=out, headers=hdr)
         return StreamingResponse(

@@ -267,7 +267,7 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
                   <tr key={k.id} className="transition-colors hover:bg-subtle/50">
                     <td className="px-5 py-3 lg:pl-7">
                       <code className="inline-flex items-center rounded-md border border-hairline bg-canvas px-2 py-1 font-mono text-[11px] text-ink">
-                        bf_live_{k.key_prefix}_••••
+                        {k.key_prefix}_••••
                       </code>
                     </td>
                     <td className="px-3 py-3">
