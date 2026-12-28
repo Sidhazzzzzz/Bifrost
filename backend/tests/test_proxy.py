@@ -21,6 +21,7 @@ from app.pipeline.upstream import (
     CircuitOpenError,
     CircuitState,
     _pin_url_to_ip,
+    normalize_chat_completions_url,
 )
 
 EXPECTED_BIFROST_HEADERS = {
@@ -410,3 +411,59 @@ async def test_circuit_breaker_opens_falls_back_and_recovers(proxy_env: tuple) -
     )
     assert open_resp.status_code == 503
     assert "Retry-After" in open_resp.headers
+
+
+def test_normalize_url_preserves_query_and_fragment() -> None:
+    url = normalize_chat_completions_url(
+        "https://api.example.com/v1/chat/completions?api-version=2025-01-01#frag"
+    )
+    assert url == "https://api.example.com/v1/chat/completions?api-version=2025-01-01#frag"
+    base_url = normalize_chat_completions_url("https://api.example.com/v1?key=abc#top")
+    assert base_url == "https://api.example.com/v1/chat/completions?key=abc#top"
+
+
+async def test_invalid_upstream_url_in_half_open_keeps_breaker_open(proxy_env: tuple) -> None:
+    app, client, _ = proxy_env
+    clock = _FakeClock()
+    registry = CircuitBreakerRegistry(failure_threshold=1, cooldown_seconds=10.0, clock=clock)
+    app.state.circuit_breakers = registry
+    breaker = registry.get("openai")
+    await breaker.record_failure()
+    assert breaker.state == CircuitState.OPEN
+
+    clock.advance(10.0)
+    resp = await client.post(
+        "/v1/chat/completions",
+        headers={
+            "X-Provider-Key": "provider-key",
+            "X-Upstream-URL": "http://127.0.0.1:8080/v1",
+        },
+        json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert resp.status_code == 400
+    assert breaker.state == CircuitState.OPEN
+    assert breaker._probe_in_flight is False
+
+
+async def test_live_4xx_does_not_persist_spend(proxy_env: tuple) -> None:
+    app, client, session_factory = proxy_env
+    app.state.http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                400,
+                json={
+                    "error": {"message": "bad request"},
+                    "usage": {"prompt_tokens": 500, "completion_tokens": 100},
+                },
+            )
+        )
+    )
+    resp = await client.post(
+        "/v1/chat/completions",
+        headers={"X-Provider-Key": "provider-key"},
+        json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert resp.status_code == 400
+    async with session_factory() as session:
+        usage = (await session.execute(select(DailyUsage))).scalar_one()
+        assert usage.cost_spent_usd == 0.0

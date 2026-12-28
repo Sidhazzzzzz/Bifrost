@@ -10,6 +10,7 @@ services:
     volumes:
       - ./backend/app:/app/app
       - ./backend/tests:/app/tests:ro
+      - model_cache:/app/.cache
     environment:
       ENV: ${ENV:-production}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-bifrost}:${POSTGRES_PASSWORD:-bifrost}@postgres:5432/${POSTGRES_DB:-bifrost}
@@ -33,7 +34,7 @@ services:
       interval: 15s
       timeout: 5s
       retries: 3
-      start_period: 15s
+      start_period: 60s
     restart: unless-stopped
 
   redis:
@@ -66,3 +67,4 @@ services:
 volumes:
   redis_data:
   postgres_data:
+  model_cache:

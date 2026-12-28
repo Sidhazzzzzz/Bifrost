@@ -7,13 +7,10 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 
+from app.pipeline.cache import SemanticCache, should_bypass_cache, stream_cached_completion
+from app.pipeline.compressor import compress_messages
 from app.pipeline.guard import authenticate_api_key, check_daily_budget, check_rate_limit
-from app.pipeline.pricing import (
-    calculate_costs,
-    count_messages_tokens,
-    infer_provider,
-    list_models,
-)
+from app.pipeline.pricing import calculate_costs, count_messages_tokens, infer_provider, list_models
 from app.pipeline.redactor import redact_text
 from app.pipeline.telemetry import TelemetryRecord, persist_request_telemetry
 from app.pipeline.upstream import (
@@ -29,85 +26,162 @@ from app.pipeline.upstream import (
 )
 
 router = APIRouter(prefix="/v1", tags=["proxy"])
-
 BIFROST_EXPOSED_HEADERS = [
-    "X-Bifrost-Trace-Id",
-    "X-Bifrost-Mode",
-    "X-Bifrost-Cache",
-    "X-Bifrost-Model-Served",
-    "X-Bifrost-Tokens-Saved",
-    "X-Bifrost-Cost-Saved-Usd",
-    "X-Bifrost-Overhead-Ms",
-    "X-Bifrost-Redactions",
+    "X-Bifrost-Trace-Id", "X-Bifrost-Mode", "X-Bifrost-Cache", "X-Bifrost-Similarity",
+    "X-Bifrost-Model-Served", "X-Bifrost-Tokens-Saved", "X-Bifrost-Cost-Saved-Usd",
+    "X-Bifrost-Overhead-Ms", "X-Bifrost-Redactions",
 ]
 
 
 class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
-
     model: str
     messages: list[dict[str, Any]] = Field(min_length=1)
     stream: bool = False
 
 
-def _bifrost_headers(
-    *,
-    trace_id: str,
-    mode: str,
-    cache_status: str,
-    model_served: str,
-    tokens_saved: int,
-    cost_saved_usd: float,
-    overhead_ms: float,
-    redaction_count: int,
+def _headers(
+    ctx: dict[str, Any], *, model: str, saved_tok: int, saved_usd: float, stream: bool = False
 ) -> dict[str, str]:
-    return {
-        "X-Bifrost-Trace-Id": trace_id,
-        "X-Bifrost-Mode": mode,
-        "X-Bifrost-Cache": cache_status,
-        "X-Bifrost-Model-Served": model_served,
-        "X-Bifrost-Tokens-Saved": str(tokens_saved),
-        "X-Bifrost-Cost-Saved-Usd": f"{cost_saved_usd:.6f}",
-        "X-Bifrost-Overhead-Ms": f"{overhead_ms:.2f}",
-        "X-Bifrost-Redactions": str(redaction_count),
+    h = {
+        "X-Bifrost-Trace-Id": ctx["trace_id"],
+        "X-Bifrost-Mode": ctx["mode"],
+        "X-Bifrost-Cache": ctx["cache_status"],
+        "X-Bifrost-Model-Served": model,
+        "X-Bifrost-Tokens-Saved": str(saved_tok),
+        "X-Bifrost-Cost-Saved-Usd": f"{saved_usd:.6f}",
+        "X-Bifrost-Overhead-Ms": f"{ctx['overhead_ms']:.2f}",
+        "X-Bifrost-Redactions": str(ctx["redaction_count"]),
     }
+    if ctx["cache_status"] == "L2_SEMANTIC" and ctx["similarity_score"] is not None:
+        h["X-Bifrost-Similarity"] = f"{ctx['similarity_score']:.4f}"
+    if stream:
+        h.update({"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return h
 
 
 def _redact_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int, list[str]]:
-    redacted: list[dict[str, Any]] = []
-    total_count = 0
-    tags: list[str] = []
-
-    for message in messages:
-        msg = dict(message)
-        content = msg.get("content")
+    out: list[dict[str, Any]] = []
+    total, tags = 0, []
+    for raw in messages:
+        msg, content = dict(raw), raw.get("content")
         if isinstance(content, str):
             res = redact_text(content)
-            msg["content"] = res.redacted_text
-            total_count += res.count
-            for tag in res.tags:
-                if tag not in tags:
-                    tags.append(tag)
+            msg["content"], total = res.redacted_text, total + res.count
+            tags.extend(t for t in res.tags if t not in tags)
         elif isinstance(content, list):
-            new_parts = []
-            for part in content:
-                if isinstance(part, dict) and part.get("type") == "text":
-                    text_val = part.get("text")
-                    if isinstance(text_val, str):
-                        res = redact_text(text_val)
-                        new_part = dict(part)
-                        new_part["text"] = res.redacted_text
-                        new_parts.append(new_part)
-                        total_count += res.count
-                        for tag in res.tags:
-                            if tag not in tags:
-                                tags.append(tag)
-                        continue
-                new_parts.append(part)
-            msg["content"] = new_parts
-        redacted.append(msg)
+            parts = []
+            for p in content:
+                if (
+                    isinstance(p, dict)
+                    and p.get("type") == "text"
+                    and isinstance(p.get("text"), str)
+                ):
+                    res = redact_text(p["text"])
+                    parts.append({**p, "text": res.redacted_text})
+                    total += res.count
+                    tags.extend(t for t in res.tags if t not in tags)
+                else:
+                    parts.append(p)
+            msg["content"] = parts
+        out.append(msg)
+    return out, total, tags
 
-    return redacted, total_count, tags
+
+def _stream_completion(trace_id: str, m: StreamMetrics) -> dict[str, Any]:
+    return {
+        "id": f"chatcmpl-{trace_id[:16]}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": m.model_served,
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "".join(m._output_chunks)},
+            "finish_reason": m.finish_reasons[0] if m.finish_reasons else "stop",
+        }],
+        "usage": {
+            "prompt_tokens": m.input_tokens,
+            "completion_tokens": m.output_tokens,
+            "total_tokens": m.input_tokens + m.output_tokens,
+        },
+    }
+
+
+def _http_client(request: Request, *, pinned_ip: str | None) -> Any:
+    if pinned_ip is not None:
+        # Use HTTP/1.1 for IP-pinned custom URLs so Host never conflicts with HTTP/2 :authority.
+        client = getattr(request.app.state, "http1_client", None)
+        if client is not None:
+            return client
+        existing = getattr(request.app.state, "http_client", None)
+        if existing is not None and getattr(existing, "_transport", None) is not None:
+            return existing
+        client = create_http_client(http2=False)
+        request.app.state.http1_client = client
+        return client
+    client = getattr(request.app.state, "http_client", None)
+    if client is None:
+        client = create_http_client()
+        request.app.state.http_client = client
+    return client
+
+
+async def _finalize_and_persist(
+    ctx: dict[str, Any], *, provider: str, model_served: str, status_code: int,
+    stream_completed: bool, tokens_in_sent: int, tokens_out: int, ttft_ms: float, total_ms: float,
+    finish_reasons: list[str], completion: dict[str, Any] | None = None, is_cache_hit: bool = False,
+) -> None:
+    if status_code >= 400:
+        cost_base, cost_actual = 0.0, 0.0
+    else:
+        cost_base, cost_actual = calculate_costs(
+            ctx["model_requested"], model_served, ctx["tokens_in_orig"], tokens_in_sent, tokens_out
+        )
+        if is_cache_hit:
+            cost_actual = 0.0
+    cache: SemanticCache | None = ctx["cache"]
+    if (
+        not is_cache_hit and not ctx["bypass"] and cache is not None
+        and status_code == 200 and stream_completed and completion is not None
+    ):
+        await cache.store(
+            tenant_id=ctx["tenant_id"], model_requested=ctx["model_requested"],
+            profile=ctx["profile"], messages=ctx["redacted_messages"], completion=completion,
+            model_served=model_served, tokens_out=tokens_out, finish_reasons=finish_reasons,
+            vector=ctx["miss_vector"], **ctx["cache_params"],
+        )
+    await persist_request_telemetry(
+        ctx["session_factory"],
+        TelemetryRecord(
+            trace_id=ctx["trace_id"], tenant_id=ctx["tenant_id"], provider=provider,
+            model_requested=ctx["model_requested"], model_served=model_served,
+            cache_status=ctx["cache_status"], profile=ctx["profile"], escalated=False,
+            similarity_score=ctx["similarity_score"], tokens_in_orig=ctx["tokens_in_orig"],
+            tokens_in_sent=tokens_in_sent, tokens_out=tokens_out, cost_baseline_usd=cost_base,
+            cost_actual_usd=cost_actual, overhead_ms=ctx["overhead_ms"], ttft_ms=ttft_ms,
+            total_ms=total_ms, redaction_count=ctx["redaction_count"],
+            finish_reasons=finish_reasons, stage_timings=ctx["stage_timings"],
+            diff_payload=ctx["diff_payload"],
+        ),
+    )
+
+
+def _stream_bg(
+    ctx: dict[str, Any], *, req_start: float, upstream_start: float,
+    provider: str, status_code: int, metrics: StreamMetrics,
+) -> BackgroundTask:
+    async def _run() -> None:
+        elapsed_ms = (time.perf_counter() - upstream_start) * 1000
+        ctx["stage_timings"]["upstream_ms"] = round(elapsed_ms, 2)
+        await _finalize_and_persist(
+            ctx, provider=provider, model_served=metrics.model_served, status_code=status_code,
+            stream_completed=metrics.completed, tokens_in_sent=metrics.input_tokens,
+            tokens_out=metrics.output_tokens, ttft_ms=metrics.ttft_ms,
+            total_ms=(time.perf_counter() - req_start) * 1000,
+            finish_reasons=metrics.finish_reasons,
+            completion=_stream_completion(ctx["trace_id"], metrics),
+        )
+    return BackgroundTask(_run)
 
 
 @router.get("/models")
@@ -123,48 +197,30 @@ async def chat_completions(
     authorization: str | None = Header(default=None),
     x_provider_key: str | None = Header(default=None, alias="X-Provider-Key"),
     x_upstream_url: str | None = Header(default=None, alias="X-Upstream-URL"),
+    x_bifrost_profile: str | None = Header(default=None, alias="X-Bifrost-Profile"),
+    x_bifrost_cache_bypass: str | None = Header(default=None, alias="X-Bifrost-Cache-Bypass"),
 ) -> JSONResponse | StreamingResponse:
-    req_start = time.perf_counter()
-    trace_id = uuid.uuid4().hex
+    req_start, trace_id = time.perf_counter(), uuid.uuid4().hex
     cfg = request.app.state.settings
     session_factory = getattr(request.app.state, "session_factory", None)
     if session_factory is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
+    profile = (x_bifrost_profile or "balanced").strip().lower() or "balanced"
+    timings: dict[str, float] = {}
 
-    stage_timings: dict[str, float] = {}
-
-    # 1-3. Virtual key / sandbox auth -> Redis RPM rate limit -> daily budget cap.
     t0 = time.perf_counter()
     async with session_factory() as session:
         auth = await authenticate_api_key(
-            authorization,
-            session=session,
-            sandbox_mode=cfg.SANDBOX_MODE,
+            authorization, session=session, sandbox_mode=cfg.SANDBOX_MODE
         )
-        stage_timings["auth_ms"] = round((time.perf_counter() - t0) * 1000, 2)
-
-        t1 = time.perf_counter()
         await check_rate_limit(getattr(request.app.state, "redis", None), auth)
-        stage_timings["rate_limit_ms"] = round((time.perf_counter() - t1) * 1000, 2)
-
-        t2 = time.perf_counter()
         await check_daily_budget(session, auth)
-        stage_timings["budget_ms"] = round((time.perf_counter() - t2) * 1000, 2)
+    timings["guard_ms"] = round((time.perf_counter() - t0) * 1000, 2)
 
-    # 4. PII / secret redaction on message contents before upstream dispatch.
-    t3 = time.perf_counter()
+    t0 = time.perf_counter()
     tokens_in_orig = count_messages_tokens(body.messages, body.model)
     redacted_messages, redaction_count, redaction_tags = _redact_messages(body.messages)
-    stage_timings["redact_ms"] = round((time.perf_counter() - t3) * 1000, 2)
-
-    # Phase 2 hooks: semantic cache lookup, prompt compression, adaptive routing.
-    cache_status = "MISS"
-    tokens_in_sent = count_messages_tokens(redacted_messages, body.model)
-    tokens_saved = 0
-    model_served = body.model
-    provider = infer_provider(body.model)
-    profile = "default"
-    escalated = False
+    timings["redact_ms"] = round((time.perf_counter() - t0) * 1000, 2)
 
     provider_key = x_provider_key.strip() if x_provider_key and x_provider_key.strip() else None
     if provider_key is not None:
@@ -173,304 +229,185 @@ async def chat_completions(
         mode = "sandbox"
     else:
         raise HTTPException(
-            status_code=400,
-            detail="Missing X-Provider-Key header (sandbox mode is disabled)",
+            status_code=400, detail="Missing X-Provider-Key header (sandbox mode is disabled)"
         )
 
-    overhead_ms = (time.perf_counter() - req_start) * 1000
+    stream_opts = getattr(body, "stream_options", None)
+    include_usage = isinstance(stream_opts, dict) and bool(stream_opts.get("include_usage"))
+    cache: SemanticCache | None = getattr(request.app.state, "cache", None)
+    cache_params = {
+        k: getattr(body, k, None) for k in ("max_tokens", "response_format", "stop", "seed")
+    }
+    bypass = should_bypass_cache(
+        temperature=getattr(body, "temperature", None), n=getattr(body, "n", None),
+        tools=getattr(body, "tools", None), tool_choice=getattr(body, "tool_choice", None),
+        bypass_header=x_bifrost_cache_bypass,
+    )
 
-    # --- Sandbox mode ($0 spend deterministic mock) ---
-    if mode == "sandbox":
-        provider = "sandbox"
+    t0 = time.perf_counter()
+    cache_status, similarity, miss_vector, hit = "BYPASS" if bypass else "MISS", None, None, None
+    if not bypass and cache is not None:
+        hit = await cache.lookup(
+            tenant_id=auth.tenant_id, model_requested=body.model,
+            profile=profile, messages=redacted_messages, **cache_params,
+        )
+        miss_vector = hit.vector
+        if hit.status in {"L1_EXACT", "L2_SEMANTIC"} and hit.completion is not None:
+            cache_status, similarity = hit.status, hit.similarity_score
+    timings["cache_ms"] = round((time.perf_counter() - t0) * 1000, 2)
+
+    ctx: dict[str, Any] = {
+        "session_factory": session_factory, "cache": cache, "bypass": bypass, "mode": mode,
+        "trace_id": trace_id, "tenant_id": auth.tenant_id, "model_requested": body.model,
+        "cache_status": cache_status, "profile": profile, "similarity_score": similarity,
+        "tokens_in_orig": tokens_in_orig, "redaction_count": redaction_count,
+        "stage_timings": timings, "redacted_messages": redacted_messages,
+        "cache_params": cache_params, "miss_vector": miss_vector, "overhead_ms": 0.0,
+        "diff_payload": {"redaction_tags": redaction_tags},
+    }
+
+    if hit is not None and hit.completion is not None:
+        timings.update({"compress_ms": 0.0, "upstream_ms": 0.0})
+        ctx["overhead_ms"] = (time.perf_counter() - req_start) * 1000
+        model_served = hit.model_served or body.model
+        provider = "sandbox" if mode == "sandbox" else infer_provider(model_served)
+        cost_base, _ = calculate_costs(body.model, model_served, tokens_in_orig, 0, hit.tokens_out)
+        ctx["diff_payload"] = {
+            "redaction_tags": redaction_tags, "tokens_orig": tokens_in_orig,
+            "tokens_sent": 0, "ratio": 0.0,
+        }
+        persist_kw = dict(
+            provider=provider, model_served=model_served, status_code=200, stream_completed=True,
+            tokens_in_sent=0, tokens_out=hit.tokens_out, ttft_ms=ctx["overhead_ms"],
+            total_ms=ctx["overhead_ms"], finish_reasons=hit.finish_reasons or ["stop"],
+            is_cache_hit=True,
+        )
+        hdr = _headers(ctx, model=model_served, saved_tok=tokens_in_orig, saved_usd=cost_base,
+                       stream=body.stream)
         if body.stream:
-            metrics = StreamMetrics(model_served=model_served, input_tokens=tokens_in_sent)
-            stream_opts = getattr(body, "stream_options", None)
-            include_usage = isinstance(stream_opts, dict) and bool(
-                stream_opts.get("include_usage")
+            return StreamingResponse(
+                stream_cached_completion(hit.completion, include_usage=include_usage),
+                media_type="text/event-stream", headers=hdr,
+                background=BackgroundTask(_finalize_and_persist, ctx, **persist_kw),
             )
+        background_tasks.add_task(_finalize_and_persist, ctx, **persist_kw)
+        return JSONResponse(status_code=200, content=hit.completion, headers=hdr)
+
+    t0 = time.perf_counter()
+    comp = compress_messages(redacted_messages, profile=profile, model=body.model)
+    timings["compress_ms"] = round((time.perf_counter() - t0) * 1000, 2)
+    ctx["diff_payload"] = {**comp.diff_payload, "redaction_tags": redaction_tags}
+    ctx["overhead_ms"] = (time.perf_counter() - req_start) * 1000
+    model_served = body.model
+    provider = "sandbox" if mode == "sandbox" else infer_provider(body.model)
+
+    if mode == "sandbox":
+        t0 = time.perf_counter()
+        if body.stream:
+            m = StreamMetrics(model_served=model_served, input_tokens=comp.tokens_in_sent)
             delay_s = getattr(request.app.state, "sandbox_stream_delay_s", 0.015)
-
-            async def _sandbox_bg() -> None:
-                total_ms = (time.perf_counter() - req_start) * 1000
-                cost_base, cost_actual = calculate_costs(
-                    body.model,
-                    metrics.model_served,
-                    tokens_in_orig,
-                    metrics.input_tokens,
-                    metrics.output_tokens,
-                )
-                await persist_request_telemetry(
-                    session_factory,
-                    TelemetryRecord(
-                        trace_id=trace_id,
-                        tenant_id=auth.tenant_id,
-                        provider=provider,
-                        model_requested=body.model,
-                        model_served=metrics.model_served,
-                        cache_status=cache_status,
-                        profile=profile,
-                        escalated=escalated,
-                        tokens_in_orig=tokens_in_orig,
-                        tokens_in_sent=metrics.input_tokens,
-                        tokens_out=metrics.output_tokens,
-                        cost_baseline_usd=cost_base,
-                        cost_actual_usd=cost_actual,
-                        overhead_ms=overhead_ms,
-                        ttft_ms=metrics.ttft_ms,
-                        total_ms=total_ms,
-                        redaction_count=redaction_count,
-                        finish_reasons=metrics.finish_reasons,
-                        stage_timings=stage_timings,
-                        diff_payload={"redaction_tags": redaction_tags},
-                    ),
-                )
-
-            headers = _bifrost_headers(
-                trace_id=trace_id,
-                mode=mode,
-                cache_status=cache_status,
-                model_served=model_served,
-                tokens_saved=tokens_saved,
-                cost_saved_usd=0.0,
-                overhead_ms=overhead_ms,
-                redaction_count=redaction_count,
-            )
-            headers["Cache-Control"] = "no-cache"
-            headers["X-Accel-Buffering"] = "no"
             return StreamingResponse(
                 stream_sandbox_completion(
-                    redacted_messages,
-                    model_served,
-                    metrics,
-                    request_start=req_start,
-                    include_usage=include_usage,
-                    inter_token_delay_s=delay_s,
+                    comp.messages, model_served, m, request_start=req_start,
+                    include_usage=include_usage, inter_token_delay_s=delay_s,
                 ),
                 media_type="text/event-stream",
-                headers=headers,
-                background=BackgroundTask(_sandbox_bg),
+                headers=_headers(ctx, model=model_served, saved_tok=comp.tokens_saved,
+                                 saved_usd=0.0, stream=True),
+                background=_stream_bg(ctx, req_start=req_start, upstream_start=t0,
+                                      provider=provider, status_code=200, metrics=m),
             )
-
-        completion, in_tokens, out_tokens = build_sandbox_completion(
-            redacted_messages,
-            model_served,
-            prompt_tokens=tokens_in_sent,
+        data, in_tok, out_tok = build_sandbox_completion(
+            comp.messages, model_served, prompt_tokens=comp.tokens_in_sent
         )
+        timings["upstream_ms"] = round((time.perf_counter() - t0) * 1000, 2)
         total_ms = (time.perf_counter() - req_start) * 1000
         cost_base, cost_actual = calculate_costs(
-            body.model, model_served, tokens_in_orig, in_tokens, out_tokens
+            body.model, model_served, tokens_in_orig, in_tok, out_tok
         )
-        cost_saved = max(0.0, cost_base - cost_actual)
         background_tasks.add_task(
-            persist_request_telemetry,
-            session_factory,
-            TelemetryRecord(
-                trace_id=trace_id,
-                tenant_id=auth.tenant_id,
-                provider=provider,
-                model_requested=body.model,
-                model_served=model_served,
-                cache_status=cache_status,
-                profile=profile,
-                escalated=escalated,
-                tokens_in_orig=tokens_in_orig,
-                tokens_in_sent=in_tokens,
-                tokens_out=out_tokens,
-                cost_baseline_usd=cost_base,
-                cost_actual_usd=cost_actual,
-                overhead_ms=overhead_ms,
-                ttft_ms=total_ms,
-                total_ms=total_ms,
-                redaction_count=redaction_count,
-                finish_reasons=["stop"],
-                stage_timings=stage_timings,
-                diff_payload={"redaction_tags": redaction_tags},
-            ),
+            _finalize_and_persist, ctx, provider=provider, model_served=model_served,
+            status_code=200, stream_completed=True, tokens_in_sent=in_tok, tokens_out=out_tok,
+            ttft_ms=total_ms, total_ms=total_ms, finish_reasons=["stop"], completion=data,
         )
         return JSONResponse(
-            status_code=200,
-            content=completion,
-            headers=_bifrost_headers(
-                trace_id=trace_id,
-                mode=mode,
-                cache_status=cache_status,
-                model_served=model_served,
-                tokens_saved=tokens_saved,
-                cost_saved_usd=cost_saved,
-                overhead_ms=overhead_ms,
-                redaction_count=redaction_count,
-            ),
+            status_code=200, content=data,
+            headers=_headers(ctx, model=model_served, saved_tok=comp.tokens_saved,
+                             saved_usd=max(0.0, cost_base - cost_actual)),
         )
 
-    # --- Live BYOK mode ---
     assert provider_key is not None
-    breakers = request.app.state.circuit_breakers
-    http_client = getattr(request.app.state, "http_client", None)
-    if http_client is None:
-        http_client = create_http_client()
-        request.app.state.http_client = http_client
-
     try:
-        provider, model_served, breaker = await breakers.acquire_target(provider, body.model)
+        provider, model_served, breaker = await request.app.state.circuit_breakers.acquire_target(
+            provider, body.model
+        )
     except CircuitOpenError as exc:
         raise HTTPException(
-            status_code=503,
-            detail=str(exc),
-            headers={"Retry-After": str(exc.retry_after_s)},
+            status_code=503, detail=str(exc), headers={"Retry-After": str(exc.retry_after_s)}
         ) from exc
-
     try:
         target_url, pinned_ip = await resolve_live_target(provider, x_upstream_url)
     except ValueError as exc:
-        # Configuration/SSRF rejection is a client error, not an upstream outage.
-        await breaker.record_success()
+        await breaker.release_probe()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    upstream_payload = body.model_dump(exclude_none=True)
-    upstream_payload["model"] = model_served
-    upstream_payload["messages"] = redacted_messages
+    client = _http_client(request, pinned_ip=pinned_ip)
+    payload = {
+        **body.model_dump(exclude_none=True),
+        "model": model_served,
+        "messages": comp.messages,
+    }
+    t0 = time.perf_counter()
 
     if body.stream:
-        metrics = StreamMetrics(model_served=model_served, input_tokens=tokens_in_sent)
+        m = StreamMetrics(model_served=model_served, input_tokens=comp.tokens_in_sent)
         try:
-            status_code, stream_or_err = await open_live_stream(
-                http_client,
-                breaker,
-                payload=upstream_payload,
-                api_key=provider_key,
-                target_url=target_url,
-                pinned_ip=pinned_ip,
-                metrics=metrics,
-                request_start=req_start,
+            status_code, out = await open_live_stream(
+                client, breaker, payload=payload, api_key=provider_key, target_url=target_url,
+                pinned_ip=pinned_ip, metrics=m, request_start=req_start,
             )
         except UpstreamError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-
-        headers = _bifrost_headers(
-            trace_id=trace_id,
-            mode=mode,
-            cache_status=cache_status,
-            model_served=model_served,
-            tokens_saved=tokens_saved,
-            cost_saved_usd=0.0,
-            overhead_ms=overhead_ms,
-            redaction_count=redaction_count,
-        )
-        if isinstance(stream_or_err, dict):
-            return JSONResponse(status_code=status_code, content=stream_or_err, headers=headers)
-
-        async def _live_bg() -> None:
-            total_ms = (time.perf_counter() - req_start) * 1000
-            cost_base, cost_actual = calculate_costs(
-                body.model,
-                metrics.model_served,
-                tokens_in_orig,
-                metrics.input_tokens,
-                metrics.output_tokens,
-            )
-            await persist_request_telemetry(
-                session_factory,
-                TelemetryRecord(
-                    trace_id=trace_id,
-                    tenant_id=auth.tenant_id,
-                    provider=provider,
-                    model_requested=body.model,
-                    model_served=metrics.model_served,
-                    cache_status=cache_status,
-                    profile=profile,
-                    escalated=escalated,
-                    tokens_in_orig=tokens_in_orig,
-                    tokens_in_sent=metrics.input_tokens,
-                    tokens_out=metrics.output_tokens,
-                    cost_baseline_usd=cost_base,
-                    cost_actual_usd=cost_actual,
-                    overhead_ms=overhead_ms,
-                    ttft_ms=metrics.ttft_ms,
-                    total_ms=total_ms,
-                    redaction_count=redaction_count,
-                    finish_reasons=metrics.finish_reasons,
-                    stage_timings=stage_timings,
-                    diff_payload={"redaction_tags": redaction_tags},
-                ),
-            )
-
-        headers["Cache-Control"] = "no-cache"
-        headers["X-Accel-Buffering"] = "no"
+        hdr = _headers(ctx, model=model_served, saved_tok=comp.tokens_saved, saved_usd=0.0,
+                       stream=not isinstance(out, dict))
+        if isinstance(out, dict):
+            return JSONResponse(status_code=status_code, content=out, headers=hdr)
         return StreamingResponse(
-            stream_or_err,
-            status_code=status_code,
-            media_type="text/event-stream",
-            headers=headers,
-            background=BackgroundTask(_live_bg),
+            out, status_code=status_code, media_type="text/event-stream", headers=hdr,
+            background=_stream_bg(ctx, req_start=req_start, upstream_start=t0,
+                                  provider=provider, status_code=status_code, metrics=m),
         )
 
     try:
         status_code, data = await execute_live_json(
-            http_client,
-            breaker,
-            payload=upstream_payload,
-            api_key=provider_key,
-            target_url=target_url,
-            pinned_ip=pinned_ip,
+            client, breaker, payload=payload, api_key=provider_key,
+            target_url=target_url, pinned_ip=pinned_ip,
         )
     except UpstreamError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
+    timings["upstream_ms"] = round((time.perf_counter() - t0) * 1000, 2)
     total_ms = (time.perf_counter() - req_start) * 1000
     resp_model = data.get("model") if isinstance(data.get("model"), str) else model_served
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-    in_tokens = usage.get("prompt_tokens")
-    out_tokens = usage.get("completion_tokens")
-    in_tok = int(in_tokens) if isinstance(in_tokens, int) else tokens_in_sent
-    out_tok = int(out_tokens) if isinstance(out_tokens, int) else 0
-    finish_reasons = [
-        c["finish_reason"]
-        for c in data.get("choices", [])
+    in_tok = usage.get("prompt_tokens")
+    out_tok = usage.get("completion_tokens")
+    in_tok = int(in_tok) if isinstance(in_tok, int) else comp.tokens_in_sent
+    out_tok = int(out_tok) if isinstance(out_tok, int) else 0
+    reasons = [
+        c["finish_reason"] for c in data.get("choices", [])
         if isinstance(c, dict) and isinstance(c.get("finish_reason"), str)
     ] or ["stop"]
-    cost_base, cost_actual = calculate_costs(
-        body.model, resp_model, tokens_in_orig, in_tok, out_tok
-    )
-    cost_saved = max(0.0, cost_base - cost_actual)
-
+    saved_usd = 0.0
+    if status_code < 400:
+        cb, ca = calculate_costs(body.model, resp_model, tokens_in_orig, in_tok, out_tok)
+        saved_usd = max(0.0, cb - ca)
     background_tasks.add_task(
-        persist_request_telemetry,
-        session_factory,
-        TelemetryRecord(
-            trace_id=trace_id,
-            tenant_id=auth.tenant_id,
-            provider=provider,
-            model_requested=body.model,
-            model_served=resp_model,
-            cache_status=cache_status,
-            profile=profile,
-            escalated=escalated,
-            tokens_in_orig=tokens_in_orig,
-            tokens_in_sent=in_tok,
-            tokens_out=out_tok,
-            cost_baseline_usd=cost_base,
-            cost_actual_usd=cost_actual,
-            overhead_ms=overhead_ms,
-            ttft_ms=total_ms,
-            total_ms=total_ms,
-            redaction_count=redaction_count,
-            finish_reasons=finish_reasons,
-            stage_timings=stage_timings,
-            diff_payload={"redaction_tags": redaction_tags},
-        ),
+        _finalize_and_persist, ctx, provider=provider, model_served=resp_model,
+        status_code=status_code, stream_completed=True, tokens_in_sent=in_tok, tokens_out=out_tok,
+        ttft_ms=total_ms, total_ms=total_ms, finish_reasons=reasons, completion=data,
     )
-
     return JSONResponse(
-        status_code=status_code,
-        content=data,
-        headers=_bifrost_headers(
-            trace_id=trace_id,
-            mode=mode,
-            cache_status=cache_status,
-            model_served=resp_model,
-            tokens_saved=tokens_saved,
-            cost_saved_usd=cost_saved,
-            overhead_ms=overhead_ms,
-            redaction_count=redaction_count,
-        ),
+        status_code=status_code, content=data,
+        headers=_headers(ctx, model=resp_model, saved_tok=comp.tokens_saved, saved_usd=saved_usd),
     )

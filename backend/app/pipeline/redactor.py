@@ -13,7 +13,10 @@ _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_
 _API_KEY_RE = re.compile(
     r"\b(?:"
     r"sk-ant-[A-Za-z0-9_-]{20,}"
+    r"|sk-or-v1-[0-9a-f]{64}"
     r"|sk-[A-Za-z0-9_-]{20,}"
+    r"|AIza[0-9A-Za-z_-]{35}"
+    r"|gsk_[A-Za-z0-9]{40,}"
     r"|bf_live_[0-9a-fA-F]{8}_[0-9a-fA-F]{32}"
     r"|bf_live_[A-Za-z0-9_]{16,}"
     r"|(?:AKIA|ASIA)[0-9A-Z]{16}"

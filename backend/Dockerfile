@@ -23,7 +23,10 @@ FROM python:3.12-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PATH="/opt/venv/bin:$PATH"
+    PATH="/opt/venv/bin:$PATH" \
+    HF_HOME="/app/.cache/fastembed" \
+    FASTEMBED_CACHE_PATH="/app/.cache/fastembed" \
+    TIKTOKEN_CACHE_DIR="/app/.cache/tiktoken"
 
 RUN groupadd --gid 10001 bifrost && \
     useradd --uid 10001 --gid bifrost --create-home --shell /usr/sbin/nologin bifrost
@@ -33,6 +36,7 @@ WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
 COPY --chown=bifrost:bifrost pyproject.toml ./
 COPY --chown=bifrost:bifrost app ./app
+RUN mkdir -p /app/.cache/fastembed /app/.cache/tiktoken && chown -R bifrost:bifrost /app
 
 USER bifrost
 

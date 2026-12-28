@@ -71,6 +71,7 @@ def emit_genai_telemetry(record: TelemetryRecord) -> dict[str, Any]:
         trace_id=record.trace_id,
         tenant_id=record.tenant_id,
         cache_status=record.cache_status,
+        similarity_score=record.similarity_score,
         overhead_ms=round(record.overhead_ms, 2),
         ttft_ms=round(record.ttft_ms, 2),
         total_ms=round(record.total_ms, 2),
@@ -93,7 +94,7 @@ async def persist_request_telemetry(
     today = now.date().isoformat()
     tokens_saved = max(0, record.tokens_in_orig - record.tokens_in_sent)
     cost_saved = max(0.0, record.cost_baseline_usd - record.cost_actual_usd)
-    cache_hit_inc = 1 if record.cache_status == "HIT" else 0
+    cache_hit_inc = 1 if record.cache_status in {"L1_EXACT", "L2_SEMANTIC", "HIT"} else 0
 
     try:
         async with session_factory() as session:

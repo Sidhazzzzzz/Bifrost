@@ -186,6 +186,8 @@ async def test_body_size_limit_content_length_and_streamed() -> None:
         "http://127.0.0.1:8080/v1/chat/completions",
         "http://169.254.169.254/latest/meta-data/",
         "http://10.0.0.1/v1/models",
+        "http://100.64.0.1/api",
+        "http://100.127.255.254/api",
         "http://172.16.0.1/api",
         "http://192.168.1.10/api",
         "http://[::1]:8000/",
@@ -226,6 +228,9 @@ async def test_ssrf_blocks_dns_rebinding_to_private_ip() -> None:
 def test_redactor_scrubs_all_patterns() -> None:
     openai_key = "sk-proj-1234567890abcdefghijklmnop"
     anthropic_key = "sk-ant-api03-1234567890abcdefghijklmnop"
+    google_key = "AIzaSyA1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q"
+    groq_key = "gsk_" + ("aB1cD2eF3g" * 4)
+    openrouter_key = "sk-or-v1-" + ("0123456789abcdef" * 4)
     bifrost_key, _, _ = generate_virtual_key()
     aws_key = "AKIAIOSFODNN7EXAMPLE"
     aws_secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
@@ -240,14 +245,25 @@ def test_redactor_scrubs_all_patterns() -> None:
     invalid_card = "4532-0151-1283-0367"
 
     sample = (
-        f"openai={openai_key} anthropic={anthropic_key} bifrost={bifrost_key} "
+        f"openai={openai_key} anthropic={anthropic_key} google={google_key} "
+        f"groq={groq_key} openrouter={openrouter_key} bifrost={bifrost_key} "
         f"aws={aws_key} aws_secret_access_key={aws_secret} jwt={jwt} "
         f"email={email} phone={phone} card={valid_card} not_card={invalid_card}"
     )
 
     res = redact_text(sample)
 
-    for secret in (openai_key, anthropic_key, bifrost_key, aws_key, aws_secret, jwt):
+    for secret in (
+        openai_key,
+        anthropic_key,
+        google_key,
+        groq_key,
+        openrouter_key,
+        bifrost_key,
+        aws_key,
+        aws_secret,
+        jwt,
+    ):
         assert secret not in res.redacted_text
     assert email not in res.redacted_text
     assert phone not in res.redacted_text
@@ -260,7 +276,7 @@ def test_redactor_scrubs_all_patterns() -> None:
     assert REDACTED_EMAIL in res.redacted_text
     assert REDACTED_PHONE in res.redacted_text
     assert REDACTED_CARD in res.redacted_text
-    assert res.count == 9
+    assert res.count == 12
     assert set(res.tags) == {"API_KEY", "JWT", "EMAIL", "PHONE", "CARD"}
 
 
@@ -335,3 +351,28 @@ async def test_daily_budget_cap_enforced(db_session: AsyncSession) -> None:
     assert exc.value.status_code == 429
     assert "budget" in exc.value.detail.lower()
     assert int(exc.value.headers["Retry-After"]) == 12 * 3600
+
+
+async def test_sandbox_ignores_daily_budget_cap(db_session: AsyncSession) -> None:
+    sandbox_auth = AuthContext(
+        tenant_id=SANDBOX_TENANT_ID,
+        key_id=None,
+        rpm_limit=60,
+        daily_budget_usd=5.0,
+        is_sandbox=True,
+    )
+    now = datetime(2026, 12, 28, 12, 0, 0, tzinfo=UTC)
+    db_session.add(
+        DailyUsage(
+            tenant_id=SANDBOX_TENANT_ID,
+            date="2026-12-28",
+            requests=100,
+            cache_hits=0,
+            tokens_saved=0,
+            cost_saved_usd=0.0,
+            cost_spent_usd=9.50,
+        )
+    )
+    await db_session.commit()
+    # Simulated sandbox spend exceeding $5.00 must never return 429.
+    await check_daily_budget(db_session, sandbox_auth, now=now)

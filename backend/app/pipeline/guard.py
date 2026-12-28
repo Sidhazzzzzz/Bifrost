@@ -268,6 +268,9 @@ async def check_daily_budget(
     now: datetime | None = None,
 ) -> None:
     """Reject requests with 429 when tenant daily spend has reached the budget cap."""
+    # Sandbox uses mock responses and stays RPM-limited so simulated spend never locks the demo.
+    if auth.is_sandbox:
+        return
     current = now or datetime.now(UTC)
     today = current.date().isoformat()
     usage = await session.get(DailyUsage, (auth.tenant_id, today))
@@ -286,6 +289,8 @@ async def check_daily_budget(
 def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
+    if not ip.is_global:
+        return True
     if ip.is_loopback or ip.is_link_local or ip.is_private or ip.is_unspecified:
         return True
     if ip.is_multicast or ip.is_reserved:

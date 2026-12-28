@@ -15,6 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.config import Settings
 from app.db.session import create_engine, create_session_factory, init_db
+from app.pipeline.cache import SemanticCache
+from app.pipeline.embedder import EmbeddingEngine
 from app.pipeline.guard import BodySizeLimitMiddleware
 from app.pipeline.upstream import CircuitBreakerRegistry, create_http_client
 from app.routes.proxy import BIFROST_EXPOSED_HEADERS
@@ -106,13 +108,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.db_engine = create_engine(cfg.DATABASE_URL)
         app.state.session_factory = create_session_factory(app.state.db_engine)
         app.state.http_client = create_http_client()
+        app.state.http1_client = create_http_client(http2=False)
         app.state.circuit_breakers = CircuitBreakerRegistry()
+        app.state.embedder = await EmbeddingEngine.create()
+        app.state.cache = SemanticCache(
+            redis_client=app.state.redis,
+            embedder=app.state.embedder,
+        )
         await init_db(app.state.db_engine, sandbox_mode=cfg.SANDBOX_MODE)
         logger.info("startup", env=cfg.ENV, sandbox_mode=cfg.SANDBOX_MODE)
         try:
             yield
         finally:
             await app.state.http_client.aclose()
+            await app.state.http1_client.aclose()
             await app.state.redis.aclose()
             await app.state.db_engine.dispose()
             logger.info("shutdown", env=cfg.ENV)

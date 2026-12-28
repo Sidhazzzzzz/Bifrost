@@ -90,6 +90,16 @@ class CircuitBreaker:
             self._probe_in_flight = True
             return True
 
+    def release_probe_nowait(self) -> None:
+        """Release an in-flight HALF_OPEN probe without closing or resetting failures."""
+        self._probe_in_flight = False
+        if self.state == CircuitState.HALF_OPEN:
+            self.state = CircuitState.OPEN
+
+    async def release_probe(self) -> None:
+        async with self._lock:
+            self.release_probe_nowait()
+
     async def record_success(self) -> None:
         async with self._lock:
             if self.state != CircuitState.CLOSED:
@@ -129,6 +139,7 @@ class CircuitBreakerRegistry:
         self.failure_threshold = failure_threshold
         self.cooldown_seconds = cooldown_seconds
         self._clock = clock
+        # Cross-provider fallback is opt-in; never silently reroute single-key BYOK requests.
         self._fallbacks = fallbacks or {}
         self._breakers: dict[str, CircuitBreaker] = {}
 
@@ -173,20 +184,19 @@ class CircuitBreakerRegistry:
         raise CircuitOpenError(provider, primary.seconds_until_retry())
 
 
-def create_http_client() -> httpx.AsyncClient:
+def create_http_client(*, http2: bool = True) -> httpx.AsyncClient:
     return httpx.AsyncClient(
-        http2=True,
+        http2=http2,
         timeout=httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=5.0),
         follow_redirects=False,
     )
 
 
 def normalize_chat_completions_url(base_or_full_url: str) -> str:
-    stripped = base_or_full_url.rstrip("/")
-    if stripped.endswith("/chat/completions"):
-        return stripped
-    parsed = urlparse(stripped)
+    parsed = urlparse(base_or_full_url.strip())
     path = parsed.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        return urlunparse(parsed._replace(path=path))
     if path.endswith(("/v1", "/v1beta/openai", "/openai")):
         new_path = f"{path}/chat/completions"
     else:
@@ -265,6 +275,7 @@ class StreamMetrics:
     output_tokens: int = 0
     finish_reasons: list[str] = field(default_factory=lambda: ["stop"])
     ttft_ms: float = 0.0
+    completed: bool = False
     _saw_token: bool = False
     _finish_set: set[str] = field(default_factory=set)
     _output_chunks: list[str] = field(default_factory=list)
@@ -409,6 +420,7 @@ async def stream_sandbox_completion(
         }
         yield f"data: {json.dumps(usage_chunk)}\n\n".encode()
 
+    metrics.completed = True
     yield b"data: [DONE]\n\n"
 
 
@@ -458,7 +470,10 @@ def _update_metrics_from_sse_line(
     if not line.startswith("data:"):
         return
     raw = line[5:].strip()
-    if not raw or raw == "[DONE]":
+    if not raw:
+        return
+    if raw == "[DONE]":
+        metrics.completed = True
         return
     try:
         event = json.loads(raw)
@@ -485,6 +500,7 @@ def _update_metrics_from_sse_line(
             reason = choice.get("finish_reason")
             if isinstance(reason, str) and reason:
                 metrics._finish_set.add(reason)
+                metrics.completed = True
     usage = event.get("usage")
     if isinstance(usage, dict):
         in_tok = usage.get("prompt_tokens")
@@ -543,6 +559,7 @@ async def open_live_stream(
     async def _iter_sse() -> AsyncIterator[bytes]:
         line_buffer = ""
         failed = False
+        cancelled = False
         try:
             async for chunk in response.aiter_bytes():
                 if not chunk:
@@ -555,12 +572,19 @@ async def open_live_stream(
                     _update_metrics_from_sse_line(line.strip(), metrics, request_start)
             if line_buffer.strip():
                 _update_metrics_from_sse_line(line_buffer.strip(), metrics, request_start)
+        except (asyncio.CancelledError, GeneratorExit):
+            cancelled = True
+            metrics.completed = False
+            # Release synchronously so GeneratorExit never awaits inside cleanup.
+            breaker.release_probe_nowait()
+            raise
         except (httpx.TimeoutException, httpx.TransportError):
             failed = True
+            metrics.completed = False
             await breaker.record_failure()
             raise
         finally:
-            if not failed:
+            if not failed and not cancelled:
                 await breaker.record_success()
             if metrics._finish_set:
                 metrics.finish_reasons = sorted(metrics._finish_set)
