@@ -51,9 +51,16 @@ def _multi_turn(u1: str, a1: str, u2: str) -> list[dict[str, str]]:
     ]
 
 
-def build_dataset() -> tuple[list[list[dict[str, str]]], list[int], list[str]]:
-    """Build a balanced, diverse 480-sample dataset (240 fast, 240 frontier)."""
-    samples: list[tuple[list[dict[str, str]], int, str]] = []
+def build_dataset() -> (
+    tuple[list[list[dict[str, str]]], list[int], list[str], list[str]]
+):
+    """Build a balanced, diverse 624-sample dataset (312 fast, 312 frontier).
+
+    Returns (messages_list, labels, categories, groups) where `groups` ties all
+    template variations of the same underlying source item together so train/test
+    and CV splits never leak templated siblings across folds.
+    """
+    samples: list[tuple[list[dict[str, str]], int, str, str]] = []
 
     # ---- SIMPLE / FAST (label 0): 5 categories x 48 samples = 240 ----
     qa_pairs = [
@@ -79,9 +86,10 @@ def build_dataset() -> tuple[list[list[dict[str, str]]], list[int], list[str]]:
         "Quick question: tell me the {topic} in one sentence.",
         "Can you remind me what the {topic} is?",
     ]
-    for topic, _ in qa_pairs:
+    for idx, (topic, _) in enumerate(qa_pairs):
+        group_id = f"qa:{idx}"
         for tmpl in qa_templates:
-            samples.append((_msg(tmpl.format(topic=topic)), 0, "qa"))
+            samples.append((_msg(tmpl.format(topic=topic)), 0, "qa", group_id))
 
     summary_texts = [
         "Team sync moved from 10am to 2pm Thursday because Sara is traveling.",
@@ -106,9 +114,12 @@ def build_dataset() -> tuple[list[list[dict[str, str]]], list[int], list[str]]:
         "Give a brief TL;DR of the following note: {text}",
         "Condense this update into two bullet points: {text}",
     ]
-    for text in summary_texts:
+    for idx, text in enumerate(summary_texts):
+        group_id = f"summarization:{idx}"
         for tmpl in summary_templates:
-            samples.append((_msg(tmpl.format(text=text)), 0, "summarization"))
+            samples.append(
+                (_msg(tmpl.format(text=text)), 0, "summarization", group_id)
+            )
 
     translations = [
         ("Good morning, how are you?", "Spanish"),
@@ -133,9 +144,17 @@ def build_dataset() -> tuple[list[list[dict[str, str]]], list[int], list[str]]:
         "How do you say '{phrase}' in {lang}?",
         "Provide a natural {lang} translation for: {phrase}",
     ]
-    for phrase, lang in translations:
+    for idx, (phrase, lang) in enumerate(translations):
+        group_id = f"translation:{idx}"
         for tmpl in tr_templates:
-            samples.append((_msg(tmpl.format(lang=lang, phrase=phrase)), 0, "translation"))
+            samples.append(
+                (
+                    _msg(tmpl.format(lang=lang, phrase=phrase)),
+                    0,
+                    "translation",
+                    group_id,
+                )
+            )
 
     cls_items = [
         "I love how snappy this new dashboard feels!",
@@ -160,9 +179,12 @@ def build_dataset() -> tuple[list[list[dict[str, str]]], list[int], list[str]]:
         "Label this message as billing, bug, praise, or spam: '{text}'",
         "Tag the primary customer intent in one word: '{text}'",
     ]
-    for item in cls_items:
+    for idx, item in enumerate(cls_items):
+        group_id = f"classification:{idx}"
         for tmpl in cls_templates:
-            samples.append((_msg(tmpl.format(text=item)), 0, "classification"))
+            samples.append(
+                (_msg(tmpl.format(text=item)), 0, "classification", group_id)
+            )
 
     rewrite_items = [
         "fix grammer: she dont like going to the store yesterday",
@@ -187,9 +209,12 @@ def build_dataset() -> tuple[list[list[dict[str, str]]], list[int], list[str]]:
         "Quick helper task: {item}.",
         "Keep the answer short: {item}",
     ]
-    for item in rewrite_items:
+    for idx, item in enumerate(rewrite_items):
+        group_id = f"formatting:{idx}"
         for tmpl in rewrite_templates:
-            samples.append((_msg(tmpl.format(item=item)), 0, "formatting"))
+            samples.append(
+                (_msg(tmpl.format(item=item)), 0, "formatting", group_id)
+            )
 
     # ---- COMPLEX / FRONTIER (label 1): 5 categories x 48 samples = 240 ----
     math_topics = [
@@ -216,9 +241,10 @@ def build_dataset() -> tuple[list[list[dict[str, str]]], list[int], list[str]]:
         "Include a sanity check for small parameters.",
         "Prove the correctness of your formula for the {topic}, stating every assumption.",
     ]
-    for topic in math_topics:
+    for idx, topic in enumerate(math_topics):
+        group_id = f"math:{idx}"
         for tmpl in math_templates:
-            samples.append((_msg(tmpl.format(topic=topic)), 1, "math"))
+            samples.append((_msg(tmpl.format(topic=topic)), 1, "math", group_id))
 
     sysdesign_topics = [
         "multi-region active-active payment ledger with idempotency and strong auditability",
@@ -246,9 +272,12 @@ def build_dataset() -> tuple[list[list[dict[str, str]]], list[int], list[str]]:
         "How would you architect a {topic}? Compare two competing designs and justify your "
         "storage, replication, and backpressure choices.",
     ]
-    for topic in sysdesign_topics:
+    for idx, topic in enumerate(sysdesign_topics):
+        group_id = f"system_design:{idx}"
         for tmpl in sd_templates:
-            samples.append((_msg(tmpl.format(topic=topic)), 1, "system_design"))
+            samples.append(
+                (_msg(tmpl.format(topic=topic)), 1, "system_design", group_id)
+            )
         samples.append((
             _multi_turn(
                 f"We need to design a {topic}.",
@@ -258,6 +287,7 @@ def build_dataset() -> tuple[list[list[dict[str, str]]], list[int], list[str]]:
             ),
             1,
             "system_design",
+            group_id,
         ))
 
     debug_cases = [
@@ -362,9 +392,17 @@ def build_dataset() -> tuple[list[list[dict[str, str]]], list[int], list[str]]:
         "Analyze why the following snippet exhibits a {issue}. Compare two remediation options "
         "and highlight edge cases:\n{snippet}",
     ]
-    for snippet, issue in debug_cases:
+    for idx, (snippet, issue) in enumerate(debug_cases):
+        group_id = f"debugging:{idx}"
         for tmpl in dbg_templates:
-            samples.append((_msg(tmpl.format(issue=issue, snippet=snippet)), 1, "debugging"))
+            samples.append(
+                (
+                    _msg(tmpl.format(issue=issue, snippet=snippet)),
+                    1,
+                    "debugging",
+                    group_id,
+                )
+            )
         samples.append((
             _multi_turn(
                 f"We see a sporadic {issue} in production:\n{snippet}",
@@ -374,6 +412,7 @@ def build_dataset() -> tuple[list[list[dict[str, str]]], list[int], list[str]]:
             ),
             1,
             "debugging",
+            group_id,
         ))
 
     algo_topics = [
@@ -401,9 +440,12 @@ def build_dataset() -> tuple[list[list[dict[str, str]]], list[int], list[str]]:
         "violated and compare alternative algorithms.",
         "Analyze the {topic} step-by-step, deriving tight upper and lower bounds.",
     ]
-    for topic in algo_topics:
+    for idx, topic in enumerate(algo_topics):
+        group_id = f"algorithm_proof:{idx}"
         for tmpl in algo_templates:
-            samples.append((_msg(tmpl.format(topic=topic)), 1, "algorithm_proof"))
+            samples.append(
+                (_msg(tmpl.format(topic=topic)), 1, "algorithm_proof", group_id)
+            )
 
     sec_topics = [
         "SSRF bypass via DNS rebinding, IPv6-mapped IPv4, and CGNAT 100.64.0.0/10 ranges",
@@ -431,9 +473,12 @@ def build_dataset() -> tuple[list[list[dict[str, str]]], list[int], list[str]]:
         "Design a layered mitigation strategy against {topic} covering ingress validation, "
         "runtime isolation, logging, and automated regression checks.",
     ]
-    for topic in sec_topics:
+    for idx, topic in enumerate(sec_topics):
+        group_id = f"security_audit:{idx}"
         for tmpl in sec_templates:
-            samples.append((_msg(tmpl.format(topic=topic)), 1, "security_audit"))
+            samples.append(
+                (_msg(tmpl.format(topic=topic)), 1, "security_audit", group_id)
+            )
 
     # ---- HARD / BOUNDARY FAST (label 0): ~72 ambiguous prompts ----
     hard_fast_items = [
@@ -522,8 +567,8 @@ def build_dataset() -> tuple[list[list[dict[str, str]]], list[int], list[str]]:
         "What is the simplest way to benchmark an HTTP endpoint's p95 latency?",
         "Briefly explain why storing SHA-256 hashes is safer than plaintext API keys.",
     ]
-    for item in hard_fast_items:
-        samples.append((_msg(item), 0, "hard_fast"))
+    for idx, item in enumerate(hard_fast_items):
+        samples.append((_msg(item), 0, "hard_fast", f"hard_fast:{idx}"))
 
     # ---- HARD / BOUNDARY FRONTIER (label 1): ~72 concise / subtle prompts ----
     hard_frontier_items = [
@@ -605,13 +650,14 @@ def build_dataset() -> tuple[list[list[dict[str, str]]], list[int], list[str]]:
         "Compare cursor pagination vs offset pagination for a high-write trace log table.",
         "How would you structure an SLO and burn-rate alert for an LLM routing gateway?",
     ]
-    for item in hard_frontier_items:
-        samples.append((_msg(item), 1, "hard_frontier"))
+    for idx, item in enumerate(hard_frontier_items):
+        samples.append((_msg(item), 1, "hard_frontier", f"hard_frontier:{idx}"))
 
     messages_list = [s[0] for s in samples]
     labels = [s[1] for s in samples]
     categories = [s[2] for s in samples]
-    return messages_list, labels, categories
+    groups = [s[3] for s in samples]
+    return messages_list, labels, categories, groups
 
 
 def _embed_messages(
@@ -661,13 +707,22 @@ def train_and_export(
         recall_score,
         roc_auc_score,
     )
-    from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
+    from sklearn.model_selection import (
+        GroupShuffleSplit,
+        StratifiedGroupKFold,
+        cross_val_score,
+    )
     from sklearn.pipeline import Pipeline
     from sklearn.preprocessing import StandardScaler
 
-    messages_list, labels, categories = build_dataset()
+    messages_list, labels, categories, groups = build_dataset()
     y = np.asarray(labels, dtype=np.int64)
-    print(f"Dataset size: {len(y)} (fast={int((y == 0).sum())}, frontier={int((y == 1).sum())})")
+    groups_arr = np.asarray(groups)
+    unique_groups = len(set(groups))
+    print(
+        f"Dataset size: {len(y)} across {unique_groups} groups "
+        f"(fast={int((y == 0).sum())}, frontier={int((y == 1).sum())})"
+    )
 
     print(
         f"Embedding prompts ({'test hash fallback' if use_test_embedder else MODEL_NAME})..."
@@ -681,9 +736,13 @@ def train_and_export(
     ).astype(np.float32)
     assert X.shape == (len(y), TOTAL_FEATURE_DIM), f"Unexpected shape: {X.shape}"
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, stratify=y, random_state=SEED
+    gss = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=SEED)
+    train_idx, test_idx = next(gss.split(X, y, groups=groups_arr))
+    assert set(groups_arr[train_idx]).isdisjoint(set(groups_arr[test_idx])), (
+        "Group leakage detected between train and test splits!"
     )
+    X_train, X_test = X[train_idx], X[test_idx]
+    y_train, y_test = y[train_idx], y[test_idx]
 
     emb_cols = list(range(EMBEDDING_DIM))
     struct_cols = list(range(EMBEDDING_DIM, TOTAL_FEATURE_DIM))
@@ -701,8 +760,10 @@ def train_and_export(
         ]
     )
 
-    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
-    cv_f1_scores = cross_val_score(pipe, X, y, cv=cv, scoring="f1")
+    cv = StratifiedGroupKFold(n_splits=5)
+    cv_f1_scores = cross_val_score(
+        pipe, X, y, cv=cv, groups=groups_arr, scoring="f1"
+    )
     cv_f1_mean = round(float(np.mean(cv_f1_scores)), 4)
     cv_f1_std = round(float(np.std(cv_f1_scores)), 4)
 
@@ -711,6 +772,29 @@ def train_and_export(
     y_prob = pipe.predict_proba(X_test)[:, 1]
     y_pred = (y_prob >= PROFILE_THRESHOLDS["balanced"]).astype(np.int64)
     brier = round(float(brier_score_loss(y_test, y_prob)), 4)
+
+    # Simple rule-based baseline evaluated on the exact same grouped test split.
+    norm_tok = X_test[:, EMBEDDING_DIM + 0]
+    has_code = X_test[:, EMBEDDING_DIM + 1]
+    reasoning_density = X_test[:, EMBEDDING_DIM + 4]
+    baseline_pred = (
+        (has_code >= 1.0) | (reasoning_density >= 0.35) | (norm_tok >= 0.06)
+    ).astype(np.int64)
+    baseline_metrics = {
+        "name": "rule_based_structural",
+        "rule": (
+            "has_code_block >= 1.0 or reasoning_keyword_density >= 0.35 "
+            "or norm_token_count >= 0.06"
+        ),
+        "accuracy": round(float(accuracy_score(y_test, baseline_pred)), 4),
+        "precision": round(
+            float(precision_score(y_test, baseline_pred, zero_division=0)), 4
+        ),
+        "recall": round(
+            float(recall_score(y_test, baseline_pred, zero_division=0)), 4
+        ),
+        "f1": round(float(f1_score(y_test, baseline_pred, zero_division=0)), 4),
+    }
 
     q10, q25, q50, q75, q90 = np.quantile(y_prob, [0.1, 0.25, 0.5, 0.75, 0.9])
     metrics = {
@@ -724,11 +808,15 @@ def train_and_export(
         "cv_f1_std": cv_f1_std,
     }
     print(
-        f"5-fold CV F1: {cv_f1_mean:.4f} +/- {cv_f1_std:.4f}\n"
-        f"Held-out test ({len(y_test)} samples): "
+        f"5-fold StratifiedGroupKFold CV F1: {cv_f1_mean:.4f} +/- {cv_f1_std:.4f}\n"
+        f"Held-out grouped test ({len(y_test)} samples, "
+        f"fast={int((y_test == 0).sum())}, frontier={int((y_test == 1).sum())}): "
         f"acc={metrics['accuracy']:.4f} prec={metrics['precision']:.4f} "
         f"rec={metrics['recall']:.4f} f1={metrics['f1']:.4f} "
         f"roc_auc={metrics['roc_auc']:.4f} brier={brier:.4f}\n"
+        f"Rule-based baseline (same split): "
+        f"acc={baseline_metrics['accuracy']:.4f} prec={baseline_metrics['precision']:.4f} "
+        f"rec={baseline_metrics['recall']:.4f} f1={baseline_metrics['f1']:.4f}\n"
         f"Prob quantiles: min={float(y_prob.min()):.3f} p10={q10:.3f} p25={q25:.3f} "
         f"p50={q50:.3f} p75={q75:.3f} p90={q90:.3f} max={float(y_prob.max()):.3f}"
     )
@@ -775,11 +863,23 @@ def train_and_export(
             "total": len(y),
             "train": len(y_train),
             "test": len(y_test),
+            "test_fast": int((y_test == 0).sum()),
+            "test_frontier": int((y_test == 1).sum()),
             "fast": int((y == 0).sum()),
             "frontier": int((y == 1).sum()),
+            "unique_groups": unique_groups,
+            "split_strategy": "GroupShuffleSplit(80/20) + StratifiedGroupKFold(5)",
             "categories": category_counts,
         },
         "metrics": metrics,
+        "baseline_metrics": baseline_metrics,
+        "probability_quantiles": {
+            "min": round(float(y_prob.min()), 3),
+            "p25": round(float(q25), 3),
+            "p50": round(float(q50), 3),
+            "p75": round(float(q75), 3),
+            "max": round(float(y_prob.max()), 3),
+        },
         "profile_thresholds": dict(PROFILE_THRESHOLDS),
         "escalation_margin": ESCALATION_MARGIN,
         "onnx_size_bytes": len(onnx_bytes),

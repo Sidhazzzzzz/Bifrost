@@ -150,8 +150,19 @@ def _compute_scope_id(
     return hashlib.sha256(_canonical_json(scope_tuple).encode("utf-8")).hexdigest()
 
 
+def _non_system_query_length(messages: Sequence[dict[str, Any]]) -> int:
+    parts = [
+        f"{m.get('role', 'user')}: {_message_text(m)}"
+        for m in messages
+        if m.get("role") != "system"
+    ]
+    return len("\n".join(parts).strip())
+
+
 def _l2_eligible(messages: Sequence[dict[str, Any]], query_text: str) -> bool:
-    if not query_text or len(query_text) > MAX_L2_QUERY_CHARS:
+    if not query_text:
+        return False
+    if _non_system_query_length(messages) > MAX_L2_QUERY_CHARS:
         return False
     if _has_non_text_content(messages):
         return False
@@ -163,13 +174,33 @@ def _compute_messages_hash(messages: Sequence[dict[str, Any]]) -> str:
     return hashlib.sha256(_canonical_json(list(messages)).encode("utf-8")).hexdigest()
 
 
-def _embedding_query_text(messages: Sequence[dict[str, Any]]) -> str:
+def _embedding_query_text(
+    messages: Sequence[dict[str, Any]],
+    *,
+    max_chars: int = MAX_L2_QUERY_CHARS,
+) -> str:
+    """Build embedding query text keeping the most recent turns within `max_chars`."""
     parts = [
         f"{m.get('role', 'user')}: {_message_text(m)}"
         for m in messages
         if m.get("role") != "system"
     ]
-    return "\n".join(parts).strip()
+    joined = "\n".join(parts).strip()
+    if len(joined) <= max_chars:
+        return joined
+
+    kept: list[str] = []
+    total = 0
+    for part in reversed(parts):
+        sep = 1 if kept else 0
+        if kept and total + sep + len(part) > max_chars:
+            break
+        kept.append(part)
+        total += sep + len(part)
+    tail = "\n".join(reversed(kept)).strip()
+    if len(tail) > max_chars:
+        return tail[-max_chars:]
+    return tail
 
 
 def _encode_vector(vec: np.ndarray) -> str:

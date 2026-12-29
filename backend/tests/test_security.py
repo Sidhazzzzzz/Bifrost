@@ -632,3 +632,31 @@ async def test_effective_budget_cap_and_atomic_redis_reservation(
     down.incrbyfloat.side_effect = ConnectionError("redis down")
     assert await reserve_daily_budget(down, auth, 0.50, now=now) is None
     assert await reserve_daily_budget(None, auth, 0.50, now=now) is None
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected"),
+    [
+        (
+            "postgresql://user:pass@ep-demo.us-east-2.aws.neon.tech/neondb"
+            "?sslmode=require&channel_binding=require",
+            "postgresql+asyncpg://user:pass@ep-demo.us-east-2.aws.neon.tech/neondb?ssl=require",
+        ),
+        (
+            "postgres://user:pass@db.example.com:5432/bifrost",
+            "postgresql+asyncpg://user:pass@db.example.com:5432/bifrost",
+        ),
+        (
+            "postgresql+asyncpg://user:pass@db.example.com/bifrost"
+            "?sslmode=verify-full&ssl=true&channel_binding=require",
+            "postgresql+asyncpg://user:pass@db.example.com/bifrost?ssl=true",
+        ),
+        (
+            "sqlite+aiosqlite:///./bifrost.db",
+            "sqlite+aiosqlite:///./bifrost.db",
+        ),
+    ],
+)
+def test_database_url_normalization(raw_url: str, expected: str) -> None:
+    cfg = Settings(_env_file=None, DATABASE_URL=raw_url)
+    assert cfg.DATABASE_URL == expected

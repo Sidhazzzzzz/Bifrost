@@ -13,7 +13,7 @@ from app.config import Settings
 from app.db.models import ApiKey, DailyUsage, RequestLog, Tenant, generate_virtual_key
 from app.db.session import create_engine, create_session_factory, init_db
 from app.main import create_app
-from app.pipeline.cache import MAX_L2_QUERY_CHARS, SemanticCache
+from app.pipeline.cache import MAX_L2_QUERY_CHARS, SemanticCache, _embedding_query_text
 from app.pipeline.compressor import compress_messages
 from app.pipeline.embedder import EmbeddingEngine
 
@@ -825,3 +825,15 @@ async def test_cache_scope_separates_sampling_params(cache_env: tuple) -> None:
         json={**base, "top_p": 0.9, "max_completion_tokens": 64, "temperature": 0.1},
     )
     assert r_same.headers["X-Bifrost-Cache"] == "L1_EXACT"
+
+
+def test_embedding_query_text_keeps_recent_turns() -> None:
+    old_history = [
+        {"role": "user", "content": "OLD_TURN " * 250},
+        {"role": "assistant", "content": "OLD_REPLY " * 100},
+        {"role": "user", "content": "LATEST_QUESTION_MARKER"},
+    ]
+    q = _embedding_query_text(old_history)
+    assert len(q) <= MAX_L2_QUERY_CHARS
+    assert "LATEST_QUESTION_MARKER" in q
+    assert "OLD_TURN" not in q
