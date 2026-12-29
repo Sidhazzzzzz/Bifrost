@@ -467,3 +467,83 @@ async def test_live_4xx_does_not_persist_spend(proxy_env: tuple) -> None:
     async with session_factory() as session:
         usage = (await session.execute(select(DailyUsage))).scalar_one()
         assert usage.cost_spent_usd == 0.0
+
+
+async def test_streaming_cache_miss_reports_cost_saved_header(proxy_env: tuple) -> None:
+    app, client, _ = proxy_env
+
+    class _FastStubRouter:
+        is_loaded = True
+
+        def needs_embedding(self, **_kwargs: object) -> bool:
+            return False
+
+        async def route(self, *_args: object, **_kwargs: object) -> object:
+            from app.pipeline.router import RoutingDecision
+
+            return RoutingDecision(
+                tier="fast",
+                model_served="gpt-4o-mini",
+                complexity_score=0.1,
+                escalated=False,
+                reason="below_threshold",
+            )
+
+    app.state.router = _FastStubRouter()
+    app.state.sandbox_stream_delay_s = 0.0
+
+    async with client.stream(
+        "POST",
+        "/v1/chat/completions",
+        json={
+            "model": "gpt-4o",
+            "stream": True,
+            "messages": [{"role": "user", "content": "What is the capital of France?"}],
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        assert resp.headers["X-Bifrost-Cache"] == "MISS"
+        assert resp.headers["X-Bifrost-Model-Served"] == "gpt-4o-mini"
+        assert float(resp.headers["X-Bifrost-Cost-Saved-Usd"]) > 0.0
+        body = await resp.aread()
+        assert b"data: [DONE]" in body
+
+
+async def test_custom_upstream_failures_do_not_open_global_breaker(proxy_env: tuple) -> None:
+    app, client, _ = proxy_env
+    clock = _FakeClock()
+    registry = CircuitBreakerRegistry(failure_threshold=5, cooldown_seconds=30.0, clock=clock)
+    app.state.circuit_breakers = registry
+    app.state.http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(500, text="custom boom"))
+    )
+    fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+    with patch("asyncio.BaseEventLoop.getaddrinfo", new=AsyncMock(return_value=fake_addrinfo)):
+        for _ in range(5):
+            r = await client.post(
+                "/v1/chat/completions",
+                headers={
+                    "X-Provider-Key": "provider-key",
+                    "X-Upstream-URL": "https://flaky-custom.example.com/v1",
+                },
+                json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert r.status_code == 500
+
+        # Next request to that same custom host hits its own open breaker (503).
+        custom_open = await client.post(
+            "/v1/chat/completions",
+            headers={
+                "X-Provider-Key": "provider-key",
+                "X-Upstream-URL": "https://flaky-custom.example.com/v1",
+            },
+            json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert custom_open.status_code == 503
+
+    global_openai = registry.get("openai")
+    assert global_openai.state == CircuitState.CLOSED
+    assert global_openai.consecutive_failures == 0
+    # Shared provider snapshot must not expose custom upstream hosts.
+    assert "openai:flaky-custom.example.com" not in registry.snapshot()

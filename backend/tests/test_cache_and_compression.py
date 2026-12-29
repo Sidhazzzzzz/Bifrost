@@ -2,7 +2,7 @@ import json
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -489,3 +489,178 @@ def test_compressor_perf_hello_world_and_inline_code() -> None:
     )
     assert "Hello world" in res.messages[0]["content"]
     assert "`in order to  keep`" in res.messages[0]["content"]
+
+
+async def test_custom_upstream_and_anon_byok_never_cached_or_leaked(cache_env: tuple) -> None:
+    app, client, session_factory, _, _, key_a, key_b = cache_env
+    calls = 0
+
+    def _custom_upstream(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "id": f"chatcmpl-custom-{calls}",
+                "object": "chat.completion",
+                "created": 1735689600,
+                "model": "gpt-4o",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": f"Secret reply #{calls}"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
+            },
+        )
+
+    app.state.http_client = httpx.AsyncClient(transport=httpx.MockTransport(_custom_upstream))
+    fake_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 443))]
+    payload = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "Sensitive prompt from user one"}],
+    }
+
+    with patch("asyncio.BaseEventLoop.getaddrinfo", new=AsyncMock(return_value=fake_addrinfo)):
+        r1 = await client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {key_a}",
+                "X-Provider-Key": "provider-key-a",
+                "X-Upstream-URL": "https://custom.example.com/v1",
+            },
+            json=payload,
+        )
+        r2 = await client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {key_a}",
+                "X-Provider-Key": "provider-key-a",
+                "X-Upstream-URL": "https://custom.example.com/v1",
+            },
+            json=payload,
+        )
+        # Another user on the same custom upstream must never see r1's reply.
+        r3 = await client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {key_b}",
+                "X-Provider-Key": "provider-key-b",
+                "X-Upstream-URL": "https://custom.example.com/v1",
+            },
+            json=payload,
+        )
+        # Anonymous live BYOK must not cache or persist prompt previews into sandbox logs.
+        anon = await client.post(
+            "/v1/chat/completions",
+            headers={"X-Provider-Key": "anon-provider-key"},
+            json={
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": "PRIVATE_ANON_BYOK_PROMPT"}],
+            },
+        )
+
+    assert r1.headers["X-Bifrost-Cache"] == "BYPASS"
+    assert r2.headers["X-Bifrost-Cache"] == "BYPASS"
+    assert r3.headers["X-Bifrost-Cache"] == "BYPASS"
+    assert r1.json()["choices"][0]["message"]["content"] == "Secret reply #1"
+    assert r2.json()["choices"][0]["message"]["content"] == "Secret reply #2"
+    assert r3.json()["choices"][0]["message"]["content"] == "Secret reply #3"
+
+    assert anon.headers["X-Bifrost-Cache"] == "BYPASS"
+    anon_trace = anon.headers["X-Bifrost-Trace-Id"]
+    async with session_factory() as session:
+        log = await session.get(RequestLog, anon_trace)
+        assert log is not None
+        assert "PRIVATE_ANON_BYOK_PROMPT" not in (log.diff_payload_json or "")
+
+
+async def test_cache_scope_separates_sandbox_and_live_modes(cache_env: tuple) -> None:
+    _, _, _, _, cache, _, _ = cache_env
+    messages = [{"role": "user", "content": "Explain consistent hashing."}]
+    completion = {
+        "id": "chatcmpl-sbx",
+        "object": "chat.completion",
+        "model": "gpt-4o",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "Sandbox mock"},
+                "finish_reason": "stop",
+            }
+        ],
+    }
+    await cache.store(
+        tenant_id="tenant-mode-test",
+        model_requested="gpt-4o",
+        profile="balanced",
+        messages=messages,
+        completion=completion,
+        model_served="gpt-4o",
+        tokens_out=2,
+        mode="sandbox",
+    )
+    sbx_hit = await cache.lookup(
+        tenant_id="tenant-mode-test",
+        model_requested="gpt-4o",
+        profile="balanced",
+        messages=messages,
+        mode="sandbox",
+    )
+    live_miss = await cache.lookup(
+        tenant_id="tenant-mode-test",
+        model_requested="gpt-4o",
+        profile="balanced",
+        messages=messages,
+        mode="live",
+    )
+    assert sbx_hit.status == "L1_EXACT"
+    assert live_miss.status == "MISS"
+
+
+def test_compressor_preserves_tool_history_and_python_indentation() -> None:
+    # Build > ACTIVE_WINDOW_TURNS messages containing repeated turns + tool_calls + tool reply.
+    repeated_user = {"role": "user", "content": "Check status"}
+    tool_call_msg = {
+        "role": "assistant",
+        "content": "Calling tool now.   In order to check status:",
+        "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "status", "arguments": "{}"}}
+        ],
+    }
+    tool_reply = {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "In order to report:   ok   please note that ready",
+    }
+    messages = [
+        repeated_user,
+        tool_call_msg,
+        tool_reply,
+        {"role": "assistant", "content": "Turn 1"},
+        {"role": "user", "content": "Turn 2"},
+        {"role": "assistant", "content": "Turn 3"},
+        {"role": "user", "content": "Turn 4"},
+        {"role": "assistant", "content": "Turn 5"},
+        repeated_user,
+        {"role": "assistant", "content": "Final turn"},
+    ]
+    res = compress_messages(messages, profile="aggressive")
+    assert len(res.messages) == len(messages)
+    assert res.messages[1] == tool_call_msg
+    assert res.messages[2] == tool_reply
+
+    indented = (
+        "Hello there, in order to fix this function:\n"
+        "def add(a, b):\n"
+        "    if a > 0:\n"
+        "        return a  +  b\n"
+        "    return b"
+    )
+    res_indent = compress_messages([{"role": "user", "content": indented}], profile="balanced")
+    out = res_indent.messages[0]["content"]
+    assert "\n    if a > 0:\n" in out
+    assert "\n        return a + b\n" in out
+    assert "\n    return b" in out

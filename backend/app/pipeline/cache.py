@@ -99,6 +99,8 @@ def _compute_scope_id(
     profile: str,
     messages: Sequence[dict[str, Any]],
     *,
+    mode: str = "sandbox",
+    upstream_host: str = "",
     max_tokens: Any = None,
     response_format: Any = None,
     stop: Any = None,
@@ -114,7 +116,15 @@ def _compute_scope_id(
         "stop": stop,
         "seed": seed,
     }
-    scope_tuple = [tenant_id, model_requested, profile.lower(), system_hash, params]
+    scope_tuple = [
+        tenant_id,
+        mode.lower(),
+        upstream_host.lower(),
+        model_requested,
+        profile.lower(),
+        system_hash,
+        params,
+    ]
     return hashlib.sha256(_canonical_json(scope_tuple).encode("utf-8")).hexdigest()
 
 
@@ -342,6 +352,8 @@ class SemanticCache:
         model_requested: str,
         profile: str,
         messages: Sequence[dict[str, Any]],
+        mode: str = "sandbox",
+        upstream_host: str = "",
         max_tokens: Any = None,
         response_format: Any = None,
         stop: Any = None,
@@ -352,6 +364,8 @@ class SemanticCache:
             model_requested,
             profile,
             messages,
+            mode=mode,
+            upstream_host=upstream_host,
             max_tokens=max_tokens,
             response_format=response_format,
             stop=stop,
@@ -433,6 +447,8 @@ class SemanticCache:
         model_served: str,
         tokens_out: int,
         finish_reasons: list[str] | None = None,
+        mode: str = "sandbox",
+        upstream_host: str = "",
         max_tokens: Any = None,
         response_format: Any = None,
         stop: Any = None,
@@ -447,6 +463,8 @@ class SemanticCache:
             model_requested,
             profile,
             messages,
+            mode=mode,
+            upstream_host=upstream_host,
             max_tokens=max_tokens,
             response_format=response_format,
             stop=stop,

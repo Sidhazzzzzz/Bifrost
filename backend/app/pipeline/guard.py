@@ -72,6 +72,31 @@ class AuthContext:
     is_sandbox: bool = False
 
 
+@dataclass(frozen=True)
+class ControlPlaneAuth:
+    tenant_id: str
+    is_admin: bool = False
+    is_anonymous_sandbox: bool = False
+    rpm_limit: int | None = None
+    daily_budget_usd: float | None = None
+
+
+def extract_client_ip(request: Request) -> str:
+    """Return client IP without trusting the leftmost spoofable X-Forwarded-For entry."""
+    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+    if cf_ip:
+        return cf_ip
+    true_ip = (request.headers.get("true-client-ip") or "").strip()
+    if true_ip:
+        return true_ip
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        hops = [hop.strip() for hop in xff.split(",") if hop.strip()]
+        if hops:
+            return hops[-1]
+    return request.client.host if request.client else "unknown"
+
+
 class BodySizeLimitMiddleware:
     """Pure ASGI middleware rejecting requests whose body exceeds max_bytes with 413."""
 
@@ -220,12 +245,12 @@ async def authenticate_api_key(
     )
 
 
-async def resolve_control_plane_tenant(
+async def resolve_control_plane_auth(
     request: Request,
     authorization: str | None,
     session: AsyncSession,
-) -> str:
-    """Resolve tenant scope for /api/* control-plane and analytics endpoints."""
+) -> ControlPlaneAuth:
+    """Resolve tenant and privilege context for /api/* control-plane and analytics endpoints."""
     cfg = request.app.state.settings
     admin_key = (getattr(cfg, "ADMIN_API_KEY", "") or "").strip()
 
@@ -235,7 +260,11 @@ async def resolve_control_plane_tenant(
             token = parts[1].strip()
             if secrets.compare_digest(token, admin_key):
                 requested_tenant = (request.headers.get("X-Tenant-Id") or "").strip()
-                return requested_tenant or SANDBOX_TENANT_ID
+                return ControlPlaneAuth(
+                    tenant_id=requested_tenant or SANDBOX_TENANT_ID,
+                    is_admin=True,
+                    is_anonymous_sandbox=False,
+                )
 
     if authorization and authorization.strip():
         auth = await authenticate_api_key(
@@ -243,12 +272,33 @@ async def resolve_control_plane_tenant(
             session=session,
             sandbox_mode=cfg.SANDBOX_MODE,
         )
-        return auth.tenant_id
+        return ControlPlaneAuth(
+            tenant_id=auth.tenant_id,
+            is_admin=False,
+            is_anonymous_sandbox=auth.is_sandbox,
+            rpm_limit=auth.rpm_limit,
+            daily_budget_usd=auth.daily_budget_usd,
+        )
 
     if cfg.SANDBOX_MODE:
-        return SANDBOX_TENANT_ID
+        return ControlPlaneAuth(
+            tenant_id=SANDBOX_TENANT_ID,
+            is_admin=False,
+            is_anonymous_sandbox=True,
+            rpm_limit=DEFAULT_SANDBOX_RPM,
+            daily_budget_usd=DEFAULT_DAILY_BUDGET_USD,
+        )
 
     raise HTTPException(status_code=401, detail="Missing API key")
+
+
+async def resolve_control_plane_tenant(
+    request: Request,
+    authorization: str | None,
+    session: AsyncSession,
+) -> str:
+    """Resolve tenant scope for /api/* control-plane and analytics endpoints."""
+    return (await resolve_control_plane_auth(request, authorization, session)).tenant_id
 
 
 async def _enforce_sliding_window(
@@ -297,10 +347,17 @@ async def check_rate_limit(
     redis_client: redis.Redis | None,
     auth: AuthContext,
     *,
+    client_ip: str | None = None,
     window_seconds: int = DEFAULT_RPM_WINDOW_SECONDS,
 ) -> None:
     """Enforce atomic Redis sliding-window RPM limit; fail open if Redis is unavailable."""
-    scope = f"key:{auth.key_id}" if auth.key_id else f"tenant:{auth.tenant_id}"
+    if auth.key_id:
+        scope = f"key:{auth.key_id}"
+    elif auth.is_sandbox and client_ip:
+        safe_ip = client_ip.strip() or "unknown"
+        scope = f"ip:sandbox:{safe_ip}"
+    else:
+        scope = f"tenant:{auth.tenant_id}"
     await _enforce_sliding_window(
         redis_client,
         scope=scope,

@@ -7,7 +7,8 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 from sqlalchemy import func, select
 
 from app.db.models import DailyUsage, RequestLog
-from app.pipeline.guard import resolve_control_plane_tenant
+from app.db.session import SANDBOX_TENANT_ID
+from app.pipeline.guard import resolve_control_plane_auth, resolve_control_plane_tenant
 from app.pipeline.pricing import get_model_pricing
 
 router = APIRouter(prefix="/api", tags=["analytics"])
@@ -38,7 +39,7 @@ def _percentile_95(values: list[float]) -> float:
     return ordered[idx]
 
 
-def _serialize_trace(row: RequestLog) -> dict[str, Any]:
+def _serialize_trace(row: RequestLog, *, include_diff_payload: bool = True) -> dict[str, Any]:
     return {
         "trace_id": row.trace_id,
         "tenant_id": row.tenant_id,
@@ -61,7 +62,7 @@ def _serialize_trace(row: RequestLog) -> dict[str, Any]:
         "total_ms": row.total_ms,
         "redaction_count": row.redaction_count,
         "stage_timings": _parse_json(row.stage_timings_json),
-        "diff_payload": _parse_json(row.diff_payload_json),
+        "diff_payload": _parse_json(row.diff_payload_json) if include_diff_payload else {},
     }
 
 
@@ -192,7 +193,9 @@ async def list_requests(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     async with _session_factory(request)() as session:
-        tenant_id = await resolve_control_plane_tenant(request, authorization, session)
+        cp_auth = await resolve_control_plane_auth(request, authorization, session)
+        tenant_id = cp_auth.tenant_id
+        hide_previews = tenant_id == SANDBOX_TENANT_ID and cp_auth.is_anonymous_sandbox
         conditions = [RequestLog.tenant_id == tenant_id]
         if cache_status is not None:
             conditions.append(RequestLog.cache_status == cache_status)
@@ -222,7 +225,7 @@ async def list_requests(
         "total": total,
         "limit": limit,
         "offset": offset,
-        "items": [_serialize_trace(row) for row in rows],
+        "items": [_serialize_trace(row, include_diff_payload=not hide_previews) for row in rows],
     }
 
 
@@ -233,7 +236,9 @@ async def get_request_detail(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     async with _session_factory(request)() as session:
-        tenant_id = await resolve_control_plane_tenant(request, authorization, session)
+        cp_auth = await resolve_control_plane_auth(request, authorization, session)
+        tenant_id = cp_auth.tenant_id
+        hide_previews = tenant_id == SANDBOX_TENANT_ID and cp_auth.is_anonymous_sandbox
         row = (
             await session.execute(
                 select(RequestLog).where(
@@ -244,4 +249,4 @@ async def get_request_detail(
         ).scalar_one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="Trace not found")
-    return _serialize_trace(row)
+    return _serialize_trace(row, include_diff_payload=not hide_previews)

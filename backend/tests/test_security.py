@@ -1,5 +1,6 @@
 import re
 import socket
+import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,9 +40,12 @@ from app.pipeline.redactor import (
     REDACTED_CARD,
     REDACTED_EMAIL,
     REDACTED_JWT,
+    REDACTED_PASSWORD,
     REDACTED_PHONE,
+    REDACTED_PRIVATE_KEY,
     redact_text,
 )
+from app.routes.proxy import _redact_messages
 
 
 @pytest.fixture
@@ -466,3 +470,84 @@ async def test_cors_uses_explicit_methods_and_headers() -> None:
             },
         )
         assert bad_header.status_code == 400
+
+
+def test_redactor_linear_time_paths_and_new_secrets() -> None:
+    # (a) No quadratic backtracking on alternating word/delimiter input.
+    start = time.perf_counter()
+    res_perf = redact_text("a-" * 20000)
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    assert elapsed_ms < 100.0
+    assert res_perf.count == 0
+
+    # Normal file paths must not be mangled by high-entropy detection.
+    path_sample = (
+        "Edit /home/user/project/src/app.py and "
+        "/var/lib/aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV/worker.py"
+    )
+    res_path = redact_text(path_sample)
+    assert "/home/user/project/src/app.py" in res_path.redacted_text
+    assert "/var/lib/aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV/worker.py" in res_path.redacted_text
+    assert res_path.count == 0
+
+    # New secret detectors: GitHub PAT, password/passwd assignments, PEM private key.
+    gh_pat = "ghp_" + ("aB1cD2eF3gH4" * 3)
+    pem_block = "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END RSA PRIVATE KEY-----"
+    sample = f"token={gh_pat} password=SuperSecret99 passwd='AnotherSecret' {pem_block}"
+    res = redact_text(sample)
+    assert gh_pat not in res.redacted_text
+    assert "SuperSecret99" not in res.redacted_text
+    assert "AnotherSecret" not in res.redacted_text
+    assert "MIIEowIBAAK" not in res.redacted_text
+    assert REDACTED_API_KEY in res.redacted_text
+    assert REDACTED_PASSWORD in res.redacted_text
+    assert REDACTED_PRIVATE_KEY in res.redacted_text
+    assert {"API_KEY", "PASSWORD", "PRIVATE_KEY"}.issubset(set(res.tags))
+
+    # tool_calls function arguments must also be redacted.
+    messages = [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "send_email",
+                        "arguments": f'{{"to":"alice@example.com","token":"{gh_pat}"}}',
+                    },
+                }
+            ],
+        }
+    ]
+    redacted, count, tags = _redact_messages(messages)
+    fn_args = redacted[0]["tool_calls"][0]["function"]["arguments"]
+    assert "alice@example.com" not in fn_args
+    assert gh_pat not in fn_args
+    assert count == 2
+    assert {"EMAIL", "API_KEY"}.issubset(set(tags))
+
+
+async def test_anonymous_sandbox_rate_limit_scoped_by_ip() -> None:
+    seen_keys: list[str] = []
+
+    async def _capture_eval(_script: str, _numkeys: int, key: str, *args: object) -> list[int]:
+        seen_keys.append(key)
+        return [1, 1, 0]
+
+    redis_mock = AsyncMock()
+    redis_mock.eval.side_effect = _capture_eval
+    sandbox_auth = AuthContext(
+        tenant_id=SANDBOX_TENANT_ID,
+        key_id=None,
+        rpm_limit=60,
+        daily_budget_usd=5.0,
+        is_sandbox=True,
+    )
+    await check_rate_limit(redis_mock, sandbox_auth, client_ip="203.0.113.5")
+    await check_rate_limit(redis_mock, sandbox_auth, client_ip="198.51.100.7")
+    assert seen_keys == [
+        "bf:rl:ip:sandbox:203.0.113.5",
+        "bf:rl:ip:sandbox:198.51.100.7",
+    ]

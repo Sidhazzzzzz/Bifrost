@@ -1,6 +1,8 @@
+import asyncio
 import time
 import uuid
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -14,7 +16,12 @@ from app.pipeline.cache import (
     stream_cached_completion,
 )
 from app.pipeline.compressor import compress_messages
-from app.pipeline.guard import authenticate_api_key, check_daily_budget, check_rate_limit
+from app.pipeline.guard import (
+    authenticate_api_key,
+    check_daily_budget,
+    check_rate_limit,
+    extract_client_ip,
+)
 from app.pipeline.pricing import calculate_costs, count_messages_tokens, infer_provider, list_models
 from app.pipeline.redactor import redact_text
 from app.pipeline.router import ComplexityRouter
@@ -94,6 +101,21 @@ def _redact_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any
                 else:
                     parts.append(p)
             msg["content"] = parts
+        tool_calls = raw.get("tool_calls")
+        if isinstance(tool_calls, list):
+            new_tcs = []
+            for tc in tool_calls:
+                if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                    fn = tc["function"]
+                    args = fn.get("arguments")
+                    if isinstance(args, str):
+                        res = redact_text(args)
+                        total += res.count
+                        tags.extend(t for t in res.tags if t not in tags)
+                        new_tcs.append({**tc, "function": {**fn, "arguments": res.redacted_text}})
+                        continue
+                new_tcs.append(tc)
+            msg["tool_calls"] = new_tcs
         out.append(msg)
     return out, total, tags
 
@@ -151,13 +173,15 @@ async def _finalize_and_persist(
             cost_actual = 0.0
     cache: SemanticCache | None = ctx["cache"]
     if (
-        not is_cache_hit and not ctx["bypass"] and cache is not None
+        not is_cache_hit and not ctx["bypass"] and not ctx["is_anon_byok"]
+        and not ctx["upstream_host"] and cache is not None
         and status_code == 200 and stream_completed and completion is not None
     ):
         await cache.store(
             tenant_id=ctx["tenant_id"], model_requested=ctx["model_requested"],
             profile=ctx["profile"], messages=ctx["redacted_messages"], completion=completion,
             model_served=model_served, tokens_out=tokens_out, finish_reasons=finish_reasons,
+            mode=ctx["mode"], upstream_host=ctx["upstream_host"],
             vector=ctx["miss_vector"], **ctx["cache_params"],
         )
     await persist_request_telemetry(
@@ -221,20 +245,27 @@ async def chat_completions(
     timings: dict[str, float] = {}
 
     t0 = time.perf_counter()
+    client_ip = extract_client_ip(request)
     async with session_factory() as session:
         auth = await authenticate_api_key(
             authorization, session=session, sandbox_mode=cfg.SANDBOX_MODE
         )
-        await check_rate_limit(getattr(request.app.state, "redis", None), auth)
+        await check_rate_limit(
+            getattr(request.app.state, "redis", None), auth, client_ip=client_ip
+        )
         await check_daily_budget(session, auth)
     timings["guard_ms"] = round((time.perf_counter() - t0) * 1000, 2)
 
     t0 = time.perf_counter()
     tokens_in_orig = count_messages_tokens(body.messages, body.model)
-    redacted_messages, redaction_count, redaction_tags = _redact_messages(body.messages)
+    redacted_messages, redaction_count, redaction_tags = await asyncio.to_thread(
+        _redact_messages, body.messages
+    )
     timings["redact_ms"] = round((time.perf_counter() - t0) * 1000, 2)
 
     provider_key = x_provider_key.strip() if x_provider_key and x_provider_key.strip() else None
+    custom_upstream = x_upstream_url.strip() if x_upstream_url and x_upstream_url.strip() else None
+    upstream_host = urlparse(custom_upstream).netloc.lower() if custom_upstream else ""
     if provider_key is not None:
         mode = "live"
     elif cfg.SANDBOX_MODE:
@@ -243,6 +274,7 @@ async def chat_completions(
         raise HTTPException(
             status_code=400, detail="Missing X-Provider-Key header (sandbox mode is disabled)"
         )
+    is_anon_byok = auth.is_sandbox and mode == "live"
 
     stream_opts = getattr(body, "stream_options", None)
     include_usage = isinstance(stream_opts, dict) and bool(stream_opts.get("include_usage"))
@@ -250,10 +282,14 @@ async def chat_completions(
     cache_params = {
         k: getattr(body, k, None) for k in ("max_tokens", "response_format", "stop", "seed")
     }
-    bypass = should_bypass_cache(
-        temperature=getattr(body, "temperature", None), n=getattr(body, "n", None),
-        tools=getattr(body, "tools", None), tool_choice=getattr(body, "tool_choice", None),
-        bypass_header=x_bifrost_cache_bypass,
+    bypass = (
+        custom_upstream is not None
+        or is_anon_byok
+        or should_bypass_cache(
+            temperature=getattr(body, "temperature", None), n=getattr(body, "n", None),
+            tools=getattr(body, "tools", None), tool_choice=getattr(body, "tool_choice", None),
+            bypass_header=x_bifrost_cache_bypass,
+        )
     )
 
     t0 = time.perf_counter()
@@ -261,7 +297,8 @@ async def chat_completions(
     if not bypass and cache is not None:
         hit = await cache.lookup(
             tenant_id=auth.tenant_id, model_requested=body.model,
-            profile=profile, messages=redacted_messages, **cache_params,
+            profile=profile, messages=redacted_messages,
+            mode=mode, upstream_host=upstream_host, **cache_params,
         )
         miss_vector = hit.vector
         if hit.status in {"L1_EXACT", "L2_SEMANTIC"} and hit.completion is not None:
@@ -270,6 +307,7 @@ async def chat_completions(
 
     ctx: dict[str, Any] = {
         "session_factory": session_factory, "cache": cache, "bypass": bypass, "mode": mode,
+        "upstream_host": upstream_host, "is_anon_byok": is_anon_byok,
         "trace_id": trace_id, "tenant_id": auth.tenant_id, "model_requested": body.model,
         "cache_status": cache_status, "profile": profile, "similarity_score": similarity,
         "tokens_in_orig": tokens_in_orig, "redaction_count": redaction_count,
@@ -332,7 +370,15 @@ async def chat_completions(
     t0 = time.perf_counter()
     comp = compress_messages(redacted_messages, profile=profile, model=body.model)
     timings["compress_ms"] = round((time.perf_counter() - t0) * 1000, 2)
-    ctx["diff_payload"] = {**comp.diff_payload, "redaction_tags": redaction_tags}
+    if is_anon_byok:
+        ctx["diff_payload"] = {
+            "redaction_tags": redaction_tags,
+            "tokens_orig": comp.tokens_in_orig,
+            "tokens_sent": comp.tokens_in_sent,
+            "ratio": comp.diff_payload["ratio"],
+        }
+    else:
+        ctx["diff_payload"] = {**comp.diff_payload, "redaction_tags": redaction_tags}
     ctx["overhead_ms"] = (time.perf_counter() - req_start) * 1000
     provider = "sandbox" if mode == "sandbox" else infer_provider(model_served)
 
@@ -376,18 +422,17 @@ async def chat_completions(
 
     assert provider_key is not None
     try:
+        target_url, pinned_ip = await resolve_live_target(provider, custom_upstream)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
         provider, model_served, breaker = await request.app.state.circuit_breakers.acquire_target(
-            provider, model_served
+            provider, model_served, upstream_host=upstream_host or None
         )
     except CircuitOpenError as exc:
         raise HTTPException(
             status_code=503, detail=str(exc), headers={"Retry-After": str(exc.retry_after_s)}
         ) from exc
-    try:
-        target_url, pinned_ip = await resolve_live_target(provider, x_upstream_url)
-    except ValueError as exc:
-        await breaker.release_probe()
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     client = _http_client(request, pinned_ip=pinned_ip)
     payload = {

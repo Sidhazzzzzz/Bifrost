@@ -171,7 +171,8 @@ async def test_overview_timeseries_and_trace_inspector(cp_app: Any) -> None:
         assert page["total"] == 3
         assert len(page["items"]) == 2
         assert isinstance(page["items"][0]["stage_timings"], dict)
-        assert isinstance(page["items"][0]["diff_payload"], dict)
+        # H1: anonymous sandbox reads omit diff_payload prompt previews.
+        assert page["items"][0]["diff_payload"] == {}
 
         filtered = (await client.get("/api/requests?cache_status=L1_EXACT")).json()
         assert filtered["total"] == 1
@@ -180,6 +181,15 @@ async def test_overview_timeseries_and_trace_inspector(cp_app: Any) -> None:
         detail = await client.get(f"/api/requests/{r1.headers['X-Bifrost-Trace-Id']}")
         assert detail.status_code == 200
         assert detail.json()["model_served"] == "gpt-4o-mini"
+        assert detail.json()["diff_payload"] == {}
+
+        # Admin caller still sees diff_payload prompt previews on sandbox traces.
+        adm_detail = await client.get(
+            f"/api/requests/{r1.headers['X-Bifrost-Trace-Id']}",
+            headers={"Authorization": "Bearer adm_secret_test_key"},
+        )
+        assert adm_detail.status_code == 200
+        assert "original_preview" in adm_detail.json()["diff_payload"]
 
 
 @pytest.mark.asyncio
@@ -237,13 +247,28 @@ async def test_tenant_isolation_and_admin_header(cp_app: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_virtual_key_lifecycle_and_system_status(cp_app: Any) -> None:
+    admin_hdr = {"Authorization": "Bearer adm_secret_test_key"}
     transport = ASGITransport(app=cp_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        bad = await client.post("/api/keys", json={"rpm_limit": 0, "daily_budget_usd": 5.0})
+        # H1: anonymous sandbox callers cannot mint or revoke keys.
+        anon_create = await client.post(
+            "/api/keys", json={"rpm_limit": 30, "daily_budget_usd": 2.0}
+        )
+        assert anon_create.status_code == 403
+        anon_del = await client.delete("/api/keys/some-key-id")
+        assert anon_del.status_code == 403
+
+        bad = await client.post(
+            "/api/keys",
+            json={"rpm_limit": 0, "daily_budget_usd": 5.0},
+            headers=admin_hdr,
+        )
         assert bad.status_code == 422
 
         created = await client.post(
-            "/api/keys", json={"rpm_limit": 120, "daily_budget_usd": 25.0}
+            "/api/keys",
+            json={"rpm_limit": 120, "daily_budget_usd": 25.0},
+            headers=admin_hdr,
         )
         assert created.status_code == 201
         body = created.json()
@@ -268,8 +293,8 @@ async def test_virtual_key_lifecycle_and_system_status(cp_app: Any) -> None:
         assert listed[0]["id"] == key_id
         assert listed[0]["revoked_at"] is None
 
-        # Revoke key -> subsequent proxy call fails with 401.
-        revoked = await client.delete(f"/api/keys/{key_id}")
+        # Revoke key (admin) -> subsequent proxy call fails with 401.
+        revoked = await client.delete(f"/api/keys/{key_id}", headers=admin_hdr)
         assert revoked.status_code == 200
         assert revoked.json()["revoked_at"] is not None
 
@@ -292,6 +317,36 @@ async def test_virtual_key_lifecycle_and_system_status(cp_app: Any) -> None:
         assert status["circuit_breakers"]["openai"]["state"] == "closed"
         assert status["circuit_breakers"]["openai"]["consecutive_failures"] == 1
         assert status["circuit_breakers"]["openai"]["seconds_until_retry"] == 0
+
+
+@pytest.mark.asyncio
+async def test_key_limit_escalation_blocked_for_non_admin(cp_app: Any) -> None:
+    transport = ASGITransport(app=cp_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        ws = (await client.post("/api/workspaces", json={"name": "Capped WS"})).json()
+        ws_hdr = {"Authorization": f"Bearer {ws['api_key']}"}
+
+        # Exceeding caller RPM (60) or tenant daily budget (5.0) must be rejected with 403.
+        over_rpm = await client.post(
+            "/api/keys",
+            json={"rpm_limit": 200, "daily_budget_usd": 5.0},
+            headers=ws_hdr,
+        )
+        assert over_rpm.status_code == 403
+
+        over_budget = await client.post(
+            "/api/keys",
+            json={"rpm_limit": 60, "daily_budget_usd": 50.0},
+            headers=ws_hdr,
+        )
+        assert over_budget.status_code == 403
+
+        within = await client.post(
+            "/api/keys",
+            json={"rpm_limit": 30, "daily_budget_usd": 2.5},
+            headers=ws_hdr,
+        )
+        assert within.status_code == 201
 
 
 @pytest.mark.asyncio
@@ -432,3 +487,54 @@ async def test_workspace_creation_ip_rate_limited(cp_app: Any) -> None:
         blocked = await client.post("/api/workspaces", json={"name": "WS 6"})
         assert blocked.status_code == 429
         assert blocked.headers["Retry-After"] == "42"
+
+
+@pytest.mark.asyncio
+async def test_workspace_creation_uses_cf_connecting_ip(cp_app: Any) -> None:
+    seen_keys: list[str] = []
+
+    async def _capture_eval(_script: str, _numkeys: int, key: str, *args: Any) -> list[int]:
+        seen_keys.append(key)
+        return [1, 1, 0]
+
+    cp_app.state.redis.eval = _capture_eval
+
+    transport = ASGITransport(app=cp_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        r = await client.post(
+            "/api/workspaces",
+            json={"name": "CF IP Workspace"},
+            headers={
+                "CF-Connecting-IP": "203.0.113.10",
+                "True-Client-IP": "198.51.100.20",
+                "X-Forwarded-For": "192.0.2.30, 10.0.0.1",
+            },
+        )
+        assert r.status_code == 201
+    assert len(seen_keys) == 1
+    assert "203.0.113.10" in seen_keys[0]
+    assert "198.51.100.20" not in seen_keys[0]
+    assert "192.0.2.30" not in seen_keys[0]
+
+
+@pytest.mark.asyncio
+async def test_workspace_creation_uses_rightmost_xff_hop(cp_app: Any) -> None:
+    seen_keys: list[str] = []
+
+    async def _capture_eval(_script: str, _numkeys: int, key: str, *args: Any) -> list[int]:
+        seen_keys.append(key)
+        return [1, 1, 0]
+
+    cp_app.state.redis.eval = _capture_eval
+
+    transport = ASGITransport(app=cp_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        r = await client.post(
+            "/api/workspaces",
+            json={"name": "XFF Workspace"},
+            headers={"X-Forwarded-For": "192.0.2.99, 198.51.100.44"},
+        )
+        assert r.status_code == 201
+    assert len(seen_keys) == 1
+    assert "198.51.100.44" in seen_keys[0]
+    assert "192.0.2.99" not in seen_keys[0]

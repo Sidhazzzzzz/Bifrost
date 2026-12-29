@@ -9,7 +9,13 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 
 from app.db.models import ApiKey, Tenant, generate_virtual_key
-from app.pipeline.guard import check_ip_rate_limit, resolve_control_plane_tenant
+from app.db.session import SANDBOX_TENANT_ID
+from app.pipeline.guard import (
+    check_ip_rate_limit,
+    extract_client_ip,
+    resolve_control_plane_auth,
+    resolve_control_plane_tenant,
+)
 from app.pipeline.router import DEFAULT_ROUTER_MODEL_PATH
 
 router = APIRouter(prefix="/api", tags=["control"])
@@ -67,8 +73,7 @@ async def create_workspace(
     body: CreateWorkspaceRequest,
     request: Request,
 ) -> dict[str, Any]:
-    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    client_ip = forwarded or (request.client.host if request.client else "unknown")
+    client_ip = extract_client_ip(request)
     await check_ip_rate_limit(
         getattr(request.app.state, "redis", None),
         client_ip,
@@ -123,9 +128,31 @@ async def create_key(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     async with _session_factory(request)() as session:
-        tenant_id = await resolve_control_plane_tenant(request, authorization, session)
-        if await session.get(Tenant, tenant_id) is None:
+        cp_auth = await resolve_control_plane_auth(request, authorization, session)
+        tenant_id = cp_auth.tenant_id
+        if tenant_id == SANDBOX_TENANT_ID and cp_auth.is_anonymous_sandbox:
+            raise HTTPException(
+                status_code=403,
+                detail="Sandbox keys are read-only. Create a private workspace or use a key.",
+            )
+        tenant = await session.get(Tenant, tenant_id)
+        if tenant is None:
             raise HTTPException(status_code=404, detail="Tenant not found")
+        if not cp_auth.is_admin:
+            max_rpm = cp_auth.rpm_limit if cp_auth.rpm_limit is not None else 60
+            max_budget = (
+                min(cp_auth.daily_budget_usd, tenant.daily_budget_usd)
+                if cp_auth.daily_budget_usd is not None
+                else tenant.daily_budget_usd
+            )
+            if body.rpm_limit > max_rpm or body.daily_budget_usd > max_budget:
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        f"Requested key limits exceed caller limits "
+                        f"(max {max_rpm} RPM, ${max_budget:.2f}/day)"
+                    ),
+                )
         raw_key, key_prefix, key_hash = generate_virtual_key()
         api_key = ApiKey(
             tenant_id=tenant_id,
@@ -147,7 +174,13 @@ async def revoke_key(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     async with _session_factory(request)() as session:
-        tenant_id = await resolve_control_plane_tenant(request, authorization, session)
+        cp_auth = await resolve_control_plane_auth(request, authorization, session)
+        tenant_id = cp_auth.tenant_id
+        if tenant_id == SANDBOX_TENANT_ID and cp_auth.is_anonymous_sandbox:
+            raise HTTPException(
+                status_code=403,
+                detail="Sandbox keys are read-only. Create a private workspace or use a key.",
+            )
         api_key = (
             await session.execute(
                 select(ApiKey).where(ApiKey.id == key_id, ApiKey.tenant_id == tenant_id)

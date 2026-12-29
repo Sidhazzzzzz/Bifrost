@@ -179,11 +179,21 @@ def _restore_shields(text: str, shields: Sequence[tuple[str, str]]) -> str:
     return result
 
 
+def _has_tool_activity(messages: Sequence[dict[str, Any]]) -> bool:
+    return any(m.get("role") == "tool" or bool(m.get("tool_calls")) for m in messages)
+
+
 def _collapse_whitespace(text: str) -> str:
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    lines = [_MULTI_SPACE_RE.sub(" ", line).rstrip(" \t") for line in normalized.split("\n")]
+    lines: list[str] = []
+    for line in normalized.split("\n"):
+        stripped_right = line.rstrip(" \t")
+        leading_len = len(stripped_right) - len(stripped_right.lstrip(" \t"))
+        leading = stripped_right[:leading_len]
+        body = _MULTI_SPACE_RE.sub(" ", stripped_right[leading_len:])
+        lines.append(leading + body)
     joined = "\n".join(lines)
-    return _MULTI_NEWLINE_RE.sub("\n\n", joined).strip()
+    return _MULTI_NEWLINE_RE.sub("\n\n", joined).strip("\n")
 
 
 def _compress_text(text: str, *, role: str, profile: str, orig_tokens: int) -> str:
@@ -221,6 +231,8 @@ def _compress_text(text: str, *, role: str, profile: str, orig_tokens: int) -> s
 
 def _dedupe_old_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Remove repeated non-system turns older than ACTIVE_WINDOW_TURNS, keeping latest copy."""
+    if _has_tool_activity(messages):
+        return messages
     non_system_indices = [idx for idx, m in enumerate(messages) if m.get("role") != "system"]
     if len(non_system_indices) <= ACTIVE_WINDOW_TURNS:
         return messages
@@ -290,8 +302,11 @@ def compress_messages(
 
     for msg in deduped:
         role = str(msg.get("role", ""))
-        content = msg.get("content")
         new_msg = dict(msg)
+        if role == "tool" or msg.get("tool_calls"):
+            compressed_list.append(new_msg)
+            continue
+        content = msg.get("content")
         if isinstance(content, str):
             orig_msg_tokens = _cached_tokens(content)
             candidate = _compress_text(
