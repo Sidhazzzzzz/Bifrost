@@ -513,9 +513,12 @@ async def chat_completions(
                 body.model, model_served, tokens_in_orig, comp.tokens_in_sent, 0
             )
             return StreamingResponse(
-                stream_sandbox_completion(
-                    comp.messages, model_served, m, request_start=req_start,
-                    include_usage=include_usage, inter_token_delay_s=delay_s,
+                _wrap_live_stream(
+                    stream_sandbox_completion(
+                        comp.messages, model_served, m, request_start=req_start,
+                        include_usage=include_usage, inter_token_delay_s=delay_s,
+                    ),
+                    ctx, status_code=200, metrics=m,
                 ),
                 media_type="text/event-stream",
                 headers=_headers(ctx, model=model_served, saved_tok=comp.tokens_saved,
@@ -543,6 +546,14 @@ async def chat_completions(
         )
 
     assert provider_key is not None
+    if provider == "anthropic" and custom_upstream is None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Native Anthropic /v1/messages is not yet supported in Live BYOK; "
+                "provide an OpenAI-compatible X-Upstream-URL (e.g. OpenRouter)."
+            ),
+        )
     try:
         target_url, pinned_ip = await resolve_live_target(provider, custom_upstream)
     except ValueError as exc:

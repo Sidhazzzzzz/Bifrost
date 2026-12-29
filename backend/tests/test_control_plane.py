@@ -498,23 +498,36 @@ async def test_workspace_creation_uses_cf_connecting_ip(cp_app: Any) -> None:
         return [1, 1, 0]
 
     cp_app.state.redis.eval = _capture_eval
+    spoofed_headers = {
+        "CF-Connecting-IP": "203.0.113.10",
+        "True-Client-IP": "198.51.100.20",
+        "X-Forwarded-For": "192.0.2.30, 10.0.0.1",
+    }
 
     transport = ASGITransport(app=cp_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        r = await client.post(
+        # Default TRUST_CF_HEADERS=False ignores CF-Connecting-IP / True-Client-IP.
+        assert cp_app.state.settings.TRUST_CF_HEADERS is False
+        r_untrusted = await client.post(
+            "/api/workspaces",
+            json={"name": "Untrusted CF Workspace"},
+            headers=spoofed_headers,
+        )
+        assert r_untrusted.status_code == 201
+
+        cp_app.state.settings.TRUST_CF_HEADERS = True
+        r_trusted = await client.post(
             "/api/workspaces",
             json={"name": "CF IP Workspace"},
-            headers={
-                "CF-Connecting-IP": "203.0.113.10",
-                "True-Client-IP": "198.51.100.20",
-                "X-Forwarded-For": "192.0.2.30, 10.0.0.1",
-            },
+            headers=spoofed_headers,
         )
-        assert r.status_code == 201
-    assert len(seen_keys) == 1
-    assert "203.0.113.10" in seen_keys[0]
-    assert "198.51.100.20" not in seen_keys[0]
-    assert "192.0.2.30" not in seen_keys[0]
+        assert r_trusted.status_code == 201
+    assert len(seen_keys) == 2
+    assert "10.0.0.1" in seen_keys[0]
+    assert "203.0.113.10" not in seen_keys[0]
+    assert "203.0.113.10" in seen_keys[1]
+    assert "198.51.100.20" not in seen_keys[1]
+    assert "192.0.2.30" not in seen_keys[1]
 
 
 @pytest.mark.asyncio

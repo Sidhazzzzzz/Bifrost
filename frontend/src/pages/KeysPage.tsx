@@ -22,7 +22,7 @@ interface KeysPageProps {
 }
 
 export function KeysPage({ onOpenGuide }: KeysPageProps) {
-  const { workspace } = useWorkspace();
+  const { workspace, isPrivate } = useWorkspace();
   const { toast } = useToast();
   const [keys, setKeys] = useState<ApiKeyItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -176,10 +176,16 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
           </motion.button>
           <motion.button
             type="button"
-            whileTap={{ scale: 0.97 }}
+            whileTap={isPrivate ? { scale: 0.97 } : undefined}
             data-tour="keys-create"
             onClick={openCreateModal}
-            className="btn-primary"
+            disabled={!isPrivate}
+            title={
+              isPrivate
+                ? "Create a new virtual key"
+                : "Sandbox keys are read-only — create a Private Workspace from the sidebar to mint keys"
+            }
+            className="btn-primary disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5" />
             Create Virtual Key
@@ -219,6 +225,15 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
         </p>
       </div>
 
+      {!isPrivate && (
+        <div className="flex items-center gap-2 border-b border-amber-500/25 bg-amber-500/10 px-5 py-2 font-mono text-[11px] text-amber-700 dark:text-amber-300 lg:px-7">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span>
+            Sandbox keys are read-only — create a Private Workspace from the sidebar to mint keys
+          </span>
+        </div>
+      )}
+
       {error && (
         <div className="border-b border-rose-500/30 bg-rose-500/10 px-5 py-2.5 font-mono text-xs text-rose-600 dark:text-rose-400 lg:px-7">
           {error}
@@ -247,7 +262,7 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
                     <p className="font-mono text-xs text-ink-muted">
                       {loading ? "Loading virtual keys…" : "No virtual keys issued yet."}
                     </p>
-                    {!loading && (
+                    {!loading && isPrivate && (
                       <button
                         type="button"
                         onClick={openCreateModal}

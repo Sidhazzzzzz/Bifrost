@@ -87,7 +87,7 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
       setLoading(true);
       setError(null);
       try {
-        const [ov, ts] = await Promise.all([getOverview(days), getTimeseries(Math.max(days, 14))]);
+        const [ov, ts] = await Promise.all([getOverview(days), getTimeseries(days)]);
         setOverview(ov);
         setTimeseries(ts);
         if (notify) toast("Telemetry refreshed", "success");
@@ -367,7 +367,7 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
               <h2 className="text-[13px] font-semibold text-ink">Traffic &amp; Cache Hits</h2>
               <p className="font-mono text-[11px] text-ink-faint">
                 {overview ? `${formatNumber(overview.total_requests)} total requests` : "—"} ·{" "}
-                {timeseries?.days ?? 14}d window
+                {timeseries?.days ?? days}d window
               </p>
             </div>
             <div className="flex items-center gap-3 font-mono text-[11px] text-ink-muted">

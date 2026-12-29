@@ -780,3 +780,70 @@ async def test_telemetry_uses_accounting_date(proxy_env: tuple) -> None:
         assert usage is not None
         assert usage.requests == 1
         assert usage.cost_spent_usd == pytest.approx(0.005)
+
+
+async def test_live_byok_anthropic_without_upstream_url_rejected_400(proxy_env: tuple) -> None:
+    app, client, _ = proxy_env
+    resp = await client.post(
+        "/v1/chat/completions",
+        headers={"X-Provider-Key": "sk-ant-test-key"},
+        json={
+            "model": "claude-sonnet-5-6",
+            "messages": [{"role": "user", "content": "Hello"}],
+        },
+    )
+    assert resp.status_code == 400
+    assert (
+        resp.json()["detail"]
+        == "Native Anthropic /v1/messages is not yet supported in Live BYOK; "
+        "provide an OpenAI-compatible X-Upstream-URL (e.g. OpenRouter)."
+    )
+
+
+async def test_sandbox_stream_disconnect_settles_reservation(proxy_env: tuple) -> None:
+    app, client, session_factory = proxy_env
+    raw_key, key_prefix, key_hash = generate_virtual_key()
+    async with session_factory() as session:
+        session.add(Tenant(id="ws-sandbox-stream", name="WS Sandbox Stream"))
+        await session.flush()
+        session.add(
+            ApiKey(
+                tenant_id="ws-sandbox-stream",
+                key_prefix=key_prefix,
+                key_hash=key_hash,
+                rpm_limit=60,
+                daily_budget_usd=5.0,
+            )
+        )
+        await session.commit()
+
+    async def _aborted_sandbox_stream(*args: object, **kwargs: object) -> AsyncIterator[bytes]:
+        yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+        raise httpx.ReadError("simulated disconnect")
+
+    reconcile_mock = AsyncMock()
+    with (
+        patch(
+            "app.routes.proxy.reserve_daily_budget",
+            new=AsyncMock(return_value=("2026-12-29", 0.25)),
+        ),
+        patch("app.routes.proxy.reconcile_daily_budget", new=reconcile_mock),
+        patch("app.routes.proxy.stream_sandbox_completion", new=_aborted_sandbox_stream),
+    ):
+        with pytest.raises(httpx.ReadError):
+            async with client.stream(
+                "POST",
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {raw_key}"},
+                json={
+                    "model": "gpt-4o",
+                    "messages": [{"role": "user", "content": "Explain TCP briefly."}],
+                    "stream": True,
+                },
+            ) as resp:
+                assert resp.status_code == 200
+                async for _ in resp.aiter_bytes():
+                    pass
+    assert reconcile_mock.await_count == 1
+    assert reconcile_mock.await_args.args[1:4] == ("ws-sandbox-stream", "2026-12-29", 0.25)
+    assert reconcile_mock.await_args.args[4] == 0.0

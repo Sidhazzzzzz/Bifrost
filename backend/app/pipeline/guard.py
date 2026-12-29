@@ -121,13 +121,15 @@ class ControlPlaneAuth:
 
 
 def extract_client_ip(request: Request) -> str:
-    """Return client IP without trusting the leftmost spoofable X-Forwarded-For entry."""
-    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
-    if cf_ip:
-        return cf_ip
-    true_ip = (request.headers.get("true-client-ip") or "").strip()
-    if true_ip:
-        return true_ip
+    """Return client IP without trusting spoofable headers unless explicitly enabled."""
+    settings = getattr(request.app.state, "settings", None)
+    if getattr(settings, "TRUST_CF_HEADERS", False):
+        cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+        if cf_ip:
+            return cf_ip
+        true_ip = (request.headers.get("true-client-ip") or "").strip()
+        if true_ip:
+            return true_ip
     xff = (request.headers.get("x-forwarded-for") or "").strip()
     if xff:
         hops = [hop.strip() for hop in xff.split(",") if hop.strip()]

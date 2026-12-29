@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "sqlite+aiosqlite:///./bifrost.db"
     REDIS_URL: str = "redis://localhost:6379/0"
     SANDBOX_MODE: bool = True
+    TRUST_CF_HEADERS: bool = False
     ADMIN_API_KEY: str = ""
     LOG_LEVEL: str = "INFO"
     CORS_ORIGINS: Annotated[list[str], NoDecode] = Field(
