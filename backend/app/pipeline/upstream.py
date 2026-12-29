@@ -341,16 +341,55 @@ def _extract_last_user_prompt(messages: Sequence[dict[str, Any]]) -> str:
 
 def generate_sandbox_reply(messages: Sequence[dict[str, Any]], model: str) -> str:
     prompt = _extract_last_user_prompt(messages)
+    low = prompt.lower()
+
+    if "capital of japan" in low or "japan's capital" in low:
+        return "Tokyo is the capital of Japan."
+    if "halting problem" in low:
+        return (
+            "Proof outline (diagonalization):\n"
+            "- Assume a total decider `H(P, x)` returns `true` iff `P` halts on input `x`.\n"
+            "- Define `D(P)`: run `H(P, P)`; loop forever if `true`, otherwise halt.\n"
+            "- Evaluate `D(D)`: `H(D, D) == true` forces looping; `false` forces halting.\n"
+            "- Contradiction—no total decider `H` exists for arbitrary programs.\n\n"
+            "Bounded static-analysis trade-off: enforce step/depth budgets or restrict tasks "
+            "to a finite DAG. This preserves soundness (no missed non-termination) at the cost "
+            "of false positives, rejecting some valid dynamic workflows."
+        )
+    if "tcp" in low and "udp" in low:
+        return (
+            "- **Connection state:** TCP is connection-oriented (3-way handshake); "
+            "UDP is connectionless.\n"
+            "- **Ordering & delivery:** TCP guarantees ordered delivery with retransmits; "
+            "UDP is best-effort and unordered.\n"
+            "- **Congestion control:** TCP throttles on packet loss; "
+            "UDP has no built-in flow or congestion control.\n"
+            "- **Latency & use cases:** TCP favors reliability (HTTP, SQL, SSH); "
+            "UDP favors low latency (DNS, voice/video, gaming)."
+        )
+    if "webhook failed" in low:
+        return (
+            "Bifrost redacted the email, phone number, and API keys before dispatch, "
+            "so no secrets left the gateway.\n\n"
+            "Webhook debugging checklist:\n"
+            "- Check the target endpoint's HTTP status "
+            "(`401`/`403` auth vs. `400`/`422` payload).\n"
+            "- Verify the HMAC signature header matches the raw body with the active secret.\n"
+            "- Confirm DNS/TLS reachability, firewall allowlists, and response timeouts.\n"
+            "- Inspect idempotency keys and retry logs for duplicate or dropped deliveries."
+        )
+
     digest = hashlib.sha256(f"{model}:{prompt}".encode()).hexdigest()[:8]
     snippet = prompt[:80] + ("..." if len(prompt) > 80 else "")
+    hint = "Add a key in Settings → BYOK Live Mode to proxy real LLM responses."
     if snippet:
         return (
             f"[Bifrost Sandbox {model} #{digest}] Processed your request: "
-            f'"{snippet}". No external LLM API was called.'
+            f'"{snippet}". No external LLM API was called. {hint}'
         )
     return (
         f"[Bifrost Sandbox {model} #{digest}] Ready. "
-        "Send a message to test routing, streaming, and telemetry at zero API spend."
+        f"Send a message to test routing, streaming, and telemetry at zero API spend. {hint}"
     )
 
 

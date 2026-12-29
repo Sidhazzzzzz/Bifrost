@@ -1372,47 +1372,6 @@ export function PipelineXRay({
     },
     {
       index: 4,
-      name: "Token Compressor",
-      subtitle: blockedBeforePipeline
-        ? "Not reached"
-        : unknownFailure
-          ? "Telemetry unavailable"
-          : hasResponse
-            ? isCacheHit
-              ? "Short-circuited on cache hit"
-              : tokensSaved > 0
-                ? `${profile} pass · code safe`
-                : "No reducible filler found"
-            : profile === "aggressive"
-              ? "Aggressive filler pruning"
-              : "Safe · preserves code",
-      badge: blockedBeforePipeline
-        ? "Skipped"
-        : unknownFailure
-          ? "Unknown"
-          : hasResponse
-            ? isCacheHit
-              ? `${tokensSaved} saved`
-              : tokensSaved > 0
-                ? `-${tokensSaved} tok`
-                : "0 saved"
-            : streaming
-              ? "Ready"
-              : profile === "aggressive"
-                ? "Aggressive"
-                : "Safe",
-      tone: blockedBeforePipeline || unknownFailure
-        ? "neutral"
-        : hasResponse
-          ? tokensSaved > 0
-            ? "emerald"
-            : "neutral"
-          : streaming
-            ? "active"
-            : "armed",
-    },
-    {
-      index: 5,
       name: "ONNX Router",
       subtitle: blockedBeforePipeline
         ? "Not reached"
@@ -1451,6 +1410,47 @@ export function PipelineXRay({
             : streaming
               ? "active"
               : "armed",
+    },
+    {
+      index: 5,
+      name: "Token Compressor",
+      subtitle: blockedBeforePipeline
+        ? "Not reached"
+        : unknownFailure
+          ? "Telemetry unavailable"
+          : hasResponse
+            ? isCacheHit
+              ? "Short-circuited on cache hit"
+              : tokensSaved > 0
+                ? `${profile} pass · code safe`
+                : "No reducible filler found"
+            : profile === "aggressive"
+              ? "Aggressive filler pruning"
+              : "Safe · preserves code",
+      badge: blockedBeforePipeline
+        ? "Skipped"
+        : unknownFailure
+          ? "Unknown"
+          : hasResponse
+            ? isCacheHit
+              ? `${tokensSaved} saved`
+              : tokensSaved > 0
+                ? `-${tokensSaved} tok`
+                : "0 saved"
+            : streaming
+              ? "Ready"
+              : profile === "aggressive"
+                ? "Aggressive"
+                : "Safe",
+      tone: blockedBeforePipeline || unknownFailure
+        ? "neutral"
+        : hasResponse
+          ? tokensSaved > 0
+            ? "emerald"
+            : "neutral"
+          : streaming
+            ? "active"
+            : "armed",
     },
     {
       index: 6,
@@ -1681,72 +1681,74 @@ export function PipelineXRay({
       </section>
 
       {/* Collapsible Raw Headers Accordion */}
-      <section>
-        <button
-          type="button"
-          onClick={() => setHeadersOpen((v) => !v)}
-          aria-expanded={headersOpen}
-          className="flex w-full items-center justify-between px-5 py-3 text-left transition-colors hover:bg-subtle/60 focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-hairline-strong"
-        >
-          <span className="font-mono text-[11px] font-medium text-ink-muted">
-            Raw X-Bifrost-* Headers ({rawEntries.length})
-          </span>
-          <ChevronDown
-            className={`h-3.5 w-3.5 text-ink-faint transition-transform duration-150 ${
-              headersOpen ? "rotate-180 text-ink" : ""
-            }`}
-          />
-        </button>
+      {hasResponse && (
+        <section>
+          <button
+            type="button"
+            onClick={() => setHeadersOpen((v) => !v)}
+            aria-expanded={headersOpen}
+            className="flex w-full items-center justify-between px-5 py-3 text-left transition-colors hover:bg-subtle/60 focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-hairline-strong"
+          >
+            <span className="font-mono text-[11px] font-medium text-ink-muted">
+              Raw X-Bifrost-* Headers ({rawEntries.length})
+            </span>
+            <ChevronDown
+              className={`h-3.5 w-3.5 text-ink-faint transition-transform duration-150 ${
+                headersOpen ? "rotate-180 text-ink" : ""
+              }`}
+            />
+          </button>
 
-        <AnimatePresence initial={false}>
-          {headersOpen && (
-            <motion.div
-              initial={{ height: 0, opacity: 0 }}
-              animate={{ height: "auto", opacity: 1 }}
-              exit={{ height: 0, opacity: 0 }}
-              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-              className="overflow-hidden border-t border-hairline"
-            >
-              <div className="flex items-center justify-end border-b border-hairline bg-canvas/50 px-5 py-1.5">
-                <button
-                  type="button"
-                  onClick={() => void handleCopyJson()}
-                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[10px] font-medium text-ink-muted transition-colors hover:bg-subtle hover:text-ink focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
-                >
-                  {copiedJson ? (
-                    <>
-                      <Check className="h-3 w-3 text-positive" />
-                      Copied JSON
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3 w-3" />
-                      Copy JSON
-                    </>
-                  )}
-                </button>
-              </div>
-              <div className="divide-y divide-hairline px-5 py-1">
-                {rawEntries.map(([label, value]) => (
-                  <div
-                    key={label}
-                    className="flex items-center justify-between gap-3 py-1.5 font-mono text-[10.5px]"
+          <AnimatePresence initial={false}>
+            {headersOpen && (
+              <motion.div
+                initial={{ height: 0, opacity: 0 }}
+                animate={{ height: "auto", opacity: 1 }}
+                exit={{ height: 0, opacity: 0 }}
+                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                className="overflow-hidden border-t border-hairline"
+              >
+                <div className="flex items-center justify-end border-b border-hairline bg-canvas/50 px-5 py-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyJson()}
+                    className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[10px] font-medium text-ink-muted transition-colors hover:bg-subtle hover:text-ink focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
                   >
-                    <span className="truncate text-ink-faint">{label}</span>
-                    <span
-                      className={`shrink-0 tabular-nums ${
-                        value ? "text-ink" : "text-ink-faint/60"
-                      }`}
+                    {copiedJson ? (
+                      <>
+                        <Check className="h-3 w-3 text-positive" />
+                        Copied JSON
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        Copy JSON
+                      </>
+                    )}
+                  </button>
+                </div>
+                <div className="divide-y divide-hairline px-5 py-1">
+                  {rawEntries.map(([label, value]) => (
+                    <div
+                      key={label}
+                      className="flex items-center justify-between gap-3 py-1.5 font-mono text-[10.5px]"
                     >
-                      {value ?? "null"}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
-      </section>
+                      <span className="truncate text-ink-faint">{label}</span>
+                      <span
+                        className={`shrink-0 tabular-nums ${
+                          value ? "text-ink" : "text-ink-faint/60"
+                        }`}
+                      >
+                        {value ?? "null"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </section>
+      )}
     </motion.div>
   );
 }
@@ -2056,7 +2058,7 @@ function SidebarContent({
               </div>
               <div>
                 <dt className="text-ink-faint">L2 Cache</dt>
-                <dd className="tabular-nums text-ink">{status.cache_entries_in_memory} RAM</dd>
+                <dd className="tabular-nums text-ink">{status.cache_entries_in_memory} entries</dd>
               </div>
             </dl>
           ) : (
@@ -2392,7 +2394,7 @@ export function Select<T extends string = string>({
             exit={{ opacity: 0, y: placement === "top" ? -3 : 3, scale: 0.98 }}
             transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
             style={{ transformOrigin: placement === "top" ? "bottom left" : "top left" }}
-            className={`absolute left-0 z-40 overflow-hidden rounded-md border border-hairline-strong bg-surface p-1 shadow-lg shadow-black/15 dark:shadow-black/50 ${
+            className={`absolute left-0 z-40 max-w-[calc(100vw-2rem)] overflow-hidden rounded-md border border-hairline-strong bg-surface p-1 shadow-lg shadow-black/15 dark:shadow-black/50 ${
               placement === "top" ? "bottom-full mb-1.5" : "mt-1.5"
             } ${menuClassName}`}
           >
@@ -3511,28 +3513,30 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
   }
 }
 
-.metric-num {
-  @apply font-mono tabular-nums tracking-tight;
-}
+@layer components {
+  .metric-num {
+    @apply font-mono tabular-nums tracking-tight;
+  }
 
-.surface-panel {
-  @apply border border-hairline bg-surface;
-}
+  .surface-panel {
+    @apply border border-hairline bg-surface;
+  }
 
-.input-field {
-  @apply rounded-md border border-hairline bg-canvas px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-faint outline-none transition-colors focus:border-hairline-strong;
-}
+  .input-field {
+    @apply rounded-md border border-hairline bg-canvas px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-faint outline-none transition-colors focus:border-hairline-strong;
+  }
 
-.btn-primary {
-  @apply inline-flex items-center justify-center gap-1.5 rounded-md bg-action px-3 py-1.5 text-xs font-medium text-action-ink shadow-sm transition-all duration-150 hover:bg-action-hover hover:shadow disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none;
-}
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md bg-action px-3 py-1.5 text-xs font-medium text-action-ink shadow-sm transition-all duration-150 hover:bg-action-hover hover:shadow disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none;
+  }
 
-.btn-secondary {
-  @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-hairline bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-muted transition-colors duration-150 hover:border-hairline-strong hover:bg-subtle hover:text-ink disabled:cursor-not-allowed disabled:opacity-40;
-}
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-hairline bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-muted transition-colors duration-150 hover:border-hairline-strong hover:bg-subtle hover:text-ink disabled:cursor-not-allowed disabled:opacity-40;
+  }
 
-.kbd-cap {
-  @apply inline-flex h-[18px] min-w-[18px] items-center justify-center rounded border border-hairline-strong bg-subtle px-1 font-mono text-[10px] leading-none text-ink-muted;
+  .kbd-cap {
+    @apply inline-flex h-[18px] min-w-[18px] items-center justify-center rounded border border-hairline-strong bg-subtle px-1 font-mono text-[10px] leading-none text-ink-muted;
+  }
 }
 
 /* View Transition radial theme reveal */
@@ -5367,7 +5371,7 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
       >
         <motion.div variants={staggerItem} className="px-5 py-4 lg:px-6">
           <div className="flex items-center justify-between text-[11px] text-ink-muted">
-            <span>Cost Reduction</span>
+            <span>{status?.sandbox_mode ? "Cost Reduction (Simulated)" : "Cost Reduction"}</span>
             <span className="font-mono text-[10px] text-ink-faint">{days}d</span>
           </div>
           <div className="metric-num mt-1.5 text-2xl font-semibold text-positive">
@@ -5681,7 +5685,7 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
                   <div className="mb-2 font-mono text-[10px] uppercase tracking-wider text-ink-faint">
                     Frontier Score Cutoffs
                   </div>
-                  <div className="grid grid-cols-4 divide-x divide-hairline border border-hairline bg-surface">
+                  <div className="grid grid-cols-2 divide-x divide-y divide-hairline border border-hairline bg-surface sm:grid-cols-4 sm:divide-y-0">
                     {Object.entries(meta.profile_thresholds).map(([profile, threshold]) => (
                       <div key={profile} className="px-2.5 py-2 text-center">
                         <div className="font-mono text-[10px] text-ink-faint">{profile}</div>
@@ -5942,6 +5946,8 @@ export function PlaygroundPage({
   const abortRef = useRef<AbortController | null>(null);
   const settingsRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const shouldAutoScrollRef = useRef<boolean>(true);
   const threadEndRef = useRef<HTMLDivElement | null>(null);
   const lastResetRef = useRef<number>(resetSignal);
 
@@ -6009,8 +6015,9 @@ export function PlaygroundPage({
     }
   }, [input, isActive]);
 
-  // Keep thread scrolled to latest token
+  // Keep thread scrolled to latest token only when user is already near the bottom
   useEffect(() => {
+    if (!shouldAutoScrollRef.current) return;
     threadEndRef.current?.scrollIntoView({ behavior: running ? "auto" : "smooth", block: "end" });
   }, [messages, running]);
 
@@ -6040,6 +6047,7 @@ export function PlaygroundPage({
   ) => {
     const text = rawText.trim();
     if (!text || running) return;
+    shouldAutoScrollRef.current = true;
 
     const effectiveProfile = overrideProfile ?? profile;
     if (overrideProfile) onProfileChange(overrideProfile);
@@ -6203,7 +6211,7 @@ export function PlaygroundPage({
   };
 
   return (
-    <div className="flex h-[calc(100vh-3rem)] overflow-hidden lg:h-screen">
+    <div className="flex h-[calc(100dvh-3rem)] overflow-hidden lg:h-dvh">
       {/* Main Chat Column */}
       <div className="flex min-w-0 flex-1 flex-col bg-canvas">
         {/* Clean Single-Row 48px Top Bar */}
@@ -6279,7 +6287,14 @@ export function PlaygroundPage({
         </header>
 
         {/* Scrollable Conversation Thread */}
-        <div className="flex-1 overflow-y-auto">
+        <div
+          ref={scrollContainerRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            shouldAutoScrollRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 120;
+          }}
+          className="flex-1 overflow-y-auto"
+        >
           {messages.length === 0 ? (
             <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col items-center justify-center px-4 py-10 sm:px-6">
               <BifrostMark className="h-10 w-10" />
@@ -6484,7 +6499,7 @@ export function PlaygroundPage({
         </div>
 
         {/* Composer-First Docked Bottom Box */}
-        <div className="shrink-0 bg-gradient-to-t from-canvas via-canvas to-canvas/85 px-4 pb-4 pt-2 sm:px-6">
+        <div className="shrink-0 bg-gradient-to-t from-canvas via-canvas to-canvas/85 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-2 sm:px-6">
           <div className="mx-auto w-full max-w-3xl">
             <div className="rounded-2xl border border-hairline bg-surface shadow-sm transition-all duration-150 focus-within:border-hairline-strong focus-within:ring-1 focus-within:ring-hairline-strong/60">
               <textarea
@@ -7386,7 +7401,7 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
                       return (
                         <div
                           key={stage.key}
-                          className="grid grid-cols-[96px_1fr_98px] items-center gap-2.5"
+                          className="grid grid-cols-[76px_1fr_78px] items-center gap-2.5 sm:grid-cols-[96px_1fr_98px]"
                         >
                           <span className="font-mono text-[11px] text-ink-muted">{stage.label}</span>
                           <div className="relative h-3 rounded-sm bg-subtle">

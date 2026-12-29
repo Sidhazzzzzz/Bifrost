@@ -1,5 +1,6 @@
 import {
   Activity,
+  ExternalLink,
   HelpCircle,
   KeyRound,
   LayoutDashboard,
@@ -306,6 +307,16 @@ function SidebarContent({
             <p className="font-mono text-[10px] text-ink-faint">Connecting…</p>
           )}
         </div>
+
+        <a
+          href="https://github.com/Sidhazzzzzz/Bifrost"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="flex w-full items-center justify-between gap-2 rounded-md border border-hairline bg-canvas px-2.5 py-1.5 font-mono text-[10.5px] font-medium text-ink-muted transition-colors hover:border-hairline-strong hover:text-ink focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
+        >
+          <span>Self-Host · GitHub</span>
+          <ExternalLink className="h-3 w-3 shrink-0 text-ink-faint" />
+        </a>
 
         <ThemeToggle layoutId={`theme-pill-${scope}`} />
       </div>

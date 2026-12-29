@@ -171,6 +171,7 @@ class ApiKey(Base):
     key_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     rpm_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
     daily_budget_usd: Mapped[float] = mapped_column(Float, nullable=False, default=5.0)
+    role: Mapped[str] = mapped_column(String(16), nullable=False, default="member")
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
@@ -1849,6 +1850,7 @@ class AuthContext:
     rpm_limit: int
     daily_budget_usd: float
     is_sandbox: bool = False
+    role: str = "member"
 
 
 @dataclass(frozen=True)
@@ -1858,6 +1860,7 @@ class ControlPlaneAuth:
     is_anonymous_sandbox: bool = False
     rpm_limit: int | None = None
     daily_budget_usd: float | None = None
+    role: str = "member"
 
 
 def extract_client_ip(request: Request) -> str:
@@ -2030,6 +2033,7 @@ async def authenticate_api_key(
         rpm_limit=api_key.rpm_limit,
         daily_budget_usd=effective_budget,
         is_sandbox=False,
+        role=api_key.role,
     )
 
 
@@ -2046,12 +2050,13 @@ async def resolve_control_plane_auth(
         parts = authorization.strip().split(" ", 1)
         if len(parts) == 2 and parts[0].lower() == "bearer":
             token = parts[1].strip()
-            if secrets.compare_digest(token, admin_key):
+            if secrets.compare_digest(token.encode("utf-8"), admin_key.encode("utf-8")):
                 requested_tenant = (request.headers.get("X-Tenant-Id") or "").strip()
                 return ControlPlaneAuth(
                     tenant_id=requested_tenant or SANDBOX_TENANT_ID,
                     is_admin=True,
                     is_anonymous_sandbox=False,
+                    role="owner",
                 )
 
     if authorization and authorization.strip():
@@ -2066,6 +2071,7 @@ async def resolve_control_plane_auth(
             is_anonymous_sandbox=auth.is_sandbox,
             rpm_limit=auth.rpm_limit,
             daily_budget_usd=auth.daily_budget_usd,
+            role=auth.role,
         )
 
     if cfg.SANDBOX_MODE:
@@ -2568,7 +2574,7 @@ MAX_ENTROPY_TOKEN_LEN = 256
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----")
 _JWT_RE = re.compile(
-    r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
 )
 _API_KEY_RE = re.compile(
     r"\b(?:"
@@ -2601,9 +2607,9 @@ _SECRET_ASSIGN_RE = re.compile(
     r"[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9/+=_-]{20,256})[\"']?"
 )
 _PASSWORD_ASSIGN_RE = re.compile(
-    r"(?i)\b(?:password|passwd)"
-    r"[\"']?\s*[:=]\s*[\"']?([^\s\"',;]{1,256})[\"']?"
+    r"""(?i)\b(?:password|passwd)["']?\s*(?:=(?!=)|:)\s*(["'])([^"'\n]{1,256})\1"""
 )
+_ENV_PASSWORD_RE = re.compile(r"(?m)^[A-Z0-9_]*PASSWORD=([^\s#]{1,256})")
 # Linear-time token scanner (excludes '/' so POSIX/URL paths are never matched or mangled).
 _HIGH_ENTROPY_TOKEN_RE = re.compile(r"[A-Za-z0-9+=_-]+")
 _UUID_RE = re.compile(
@@ -2702,6 +2708,16 @@ def redact_text(text: str) -> RedactionResult:
         return match.group(0)
 
     def _sub_password_assign(match: re.Match[str]) -> str:
+        secret = match.group(2)
+        if "REDACTED_" in secret:
+            return match.group(0)
+        _record("PASSWORD")
+        start, end = match.span(2)
+        base = match.start(0)
+        full = match.group(0)
+        return f"{full[: start - base]}{REDACTED_PASSWORD}{full[end - base :]}"
+
+    def _sub_env_password(match: re.Match[str]) -> str:
         secret = match.group(1)
         if "REDACTED_" in secret:
             return match.group(0)
@@ -2747,6 +2763,7 @@ def redact_text(text: str) -> RedactionResult:
     result = _sub_fixed(_PHONE_RE, REDACTED_PHONE, "PHONE", result)
     result = _SECRET_ASSIGN_RE.sub(_sub_secret_assign, result)
     result = _PASSWORD_ASSIGN_RE.sub(_sub_password_assign, result)
+    result = _ENV_PASSWORD_RE.sub(_sub_env_password, result)
     result = _sub_high_entropy(result)
 
     return RedactionResult(redacted_text=result, count=count, tags=tags)
@@ -4329,7 +4346,7 @@ from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.db.models import ApiKey, Tenant, generate_virtual_key
 from app.db.session import SANDBOX_TENANT_ID
@@ -4374,6 +4391,7 @@ def _serialize_key(key: ApiKey) -> dict[str, Any]:
     return {
         "id": key.id,
         "key_prefix": key.key_prefix,
+        "role": key.role,
         "rpm_limit": key.rpm_limit,
         "daily_budget_usd": key.daily_budget_usd,
         "revoked_at": key.revoked_at.isoformat() if key.revoked_at else None,
@@ -4414,6 +4432,7 @@ async def create_workspace(
             tenant_id=tenant_id,
             key_prefix=key_prefix,
             key_hash=key_hash,
+            role="owner",
             rpm_limit=60,
             daily_budget_usd=tenant.daily_budget_usd,
         )
@@ -4458,6 +4477,11 @@ async def create_key(
                 status_code=403,
                 detail="Sandbox keys are read-only. Create a private workspace or use a key.",
             )
+        if not (cp_auth.is_admin or cp_auth.role == "owner"):
+            raise HTTPException(
+                status_code=403,
+                detail="Only owner or admin keys can create virtual keys.",
+            )
         tenant = await session.get(Tenant, tenant_id)
         if tenant is None:
             raise HTTPException(status_code=404, detail="Tenant not found")
@@ -4481,6 +4505,7 @@ async def create_key(
             tenant_id=tenant_id,
             key_prefix=key_prefix,
             key_hash=key_hash,
+            role="member",
             rpm_limit=body.rpm_limit,
             daily_budget_usd=body.daily_budget_usd,
         )
@@ -4504,6 +4529,11 @@ async def revoke_key(
                 status_code=403,
                 detail="Sandbox keys are read-only. Create a private workspace or use a key.",
             )
+        if not (cp_auth.is_admin or cp_auth.role == "owner"):
+            raise HTTPException(
+                status_code=403,
+                detail="Only owner or admin keys can revoke virtual keys.",
+            )
         api_key = (
             await session.execute(
                 select(ApiKey).where(ApiKey.id == key_id, ApiKey.tenant_id == tenant_id)
@@ -4512,6 +4542,25 @@ async def revoke_key(
         if api_key is None:
             raise HTTPException(status_code=404, detail="API key not found")
         if api_key.revoked_at is None:
+            if api_key.role == "owner":
+                active_owners = int(
+                    (
+                        await session.execute(
+                            select(func.count())
+                            .select_from(ApiKey)
+                            .where(
+                                ApiKey.tenant_id == tenant_id,
+                                ApiKey.role == "owner",
+                                ApiKey.revoked_at.is_(None),
+                            )
+                        )
+                    ).scalar_one()
+                )
+                if active_owners <= 1:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Cannot revoke the last active owner key.",
+                    )
             api_key.revoked_at = datetime.now(UTC)
             await session.commit()
             await session.refresh(api_key)
@@ -4548,6 +4597,7 @@ async def system_status(
 ### backend/app/routes/proxy.py
 ```py
 import asyncio
+import json
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -4648,6 +4698,29 @@ def _headers(
     return h
 
 
+def _redact_json_strings(value: Any) -> tuple[Any, int, list[str]]:
+    if isinstance(value, str):
+        res = redact_text(value)
+        return res.redacted_text, res.count, res.tags
+    if isinstance(value, list):
+        total, tags, out = 0, [], []
+        for item in value:
+            new_item, cnt, item_tags = _redact_json_strings(item)
+            out.append(new_item)
+            total += cnt
+            tags.extend(t for t in item_tags if t not in tags)
+        return out, total, tags
+    if isinstance(value, dict):
+        total, tags, out = 0, [], {}
+        for k, v in value.items():
+            new_v, cnt, v_tags = _redact_json_strings(v)
+            out[k] = new_v
+            total += cnt
+            tags.extend(t for t in v_tags if t not in tags)
+        return out, total, tags
+    return value, 0, []
+
+
 def _redact_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int, list[str]]:
     out: list[dict[str, Any]] = []
     total, tags = 0, []
@@ -4680,10 +4753,24 @@ def _redact_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any
                     fn = tc["function"]
                     args = fn.get("arguments")
                     if isinstance(args, str):
-                        res = redact_text(args)
-                        total += res.count
-                        tags.extend(t for t in res.tags if t not in tags)
-                        new_tcs.append({**tc, "function": {**fn, "arguments": res.redacted_text}})
+                        try:
+                            parsed_args = json.loads(args)
+                        except (ValueError, TypeError):
+                            parsed_args = None
+                        if isinstance(parsed_args, (dict, list)):
+                            clean_args, arg_cnt, arg_tags = _redact_json_strings(parsed_args)
+                            total += arg_cnt
+                            tags.extend(t for t in arg_tags if t not in tags)
+                            new_tcs.append(
+                                {**tc, "function": {**fn, "arguments": json.dumps(clean_args)}}
+                            )
+                        else:
+                            res = redact_text(args)
+                            total += res.count
+                            tags.extend(t for t in res.tags if t not in tags)
+                            new_tcs.append(
+                                {**tc, "function": {**fn, "arguments": res.redacted_text}}
+                            )
                         continue
                 new_tcs.append(tc)
             msg["tool_calls"] = new_tcs
@@ -4739,13 +4826,23 @@ def _claim_budget_reservation(ctx: dict[str, Any]) -> tuple[str, float] | None:
 
 
 async def _settle_budget(
-    ctx: dict[str, Any], *, status_code: int, stream_completed: bool, cost_actual: float
+    ctx: dict[str, Any],
+    *,
+    status_code: int,
+    stream_completed: bool,
+    cost_actual: float,
+    input_tokens: int | None = None,
 ) -> None:
     reservation = _claim_budget_reservation(ctx)
     if reservation is None:
         return
     res_date, res_amount = reservation
-    settled = 0.0 if (status_code >= 400 or not stream_completed) else cost_actual
+    if status_code >= 400:
+        settled = 0.0
+    elif not stream_completed:
+        settled = res_amount if input_tokens == 0 else cost_actual
+    else:
+        settled = cost_actual
     task = asyncio.create_task(
         reconcile_daily_budget(ctx.get("redis"), ctx["tenant_id"], res_date, res_amount, settled)
     )
@@ -4773,8 +4870,16 @@ def _wrap_live_stream(
                 await inner.aclose()
             except Exception:
                 pass
-            if status_code >= 400 or not metrics.completed:
+            if status_code >= 400:
                 cost_actual = 0.0
+            elif not metrics.completed:
+                cost_actual = (
+                    calculate_cost(
+                        metrics.model_served, metrics.input_tokens, metrics.output_tokens
+                    )
+                    if metrics.input_tokens > 0
+                    else 0.0
+                )
             else:
                 _, cost_actual = calculate_costs(
                     ctx["model_requested"],
@@ -4788,6 +4893,7 @@ def _wrap_live_stream(
                 status_code=status_code,
                 stream_completed=metrics.completed,
                 cost_actual=cost_actual,
+                input_tokens=metrics.input_tokens,
             )
 
     return _gen()
@@ -8441,6 +8547,68 @@ async def test_requests_server_side_search(cp_app: Any) -> None:
         too_long = await client.get(f"/api/requests?q={'a' * 121}")
         assert too_long.status_code == 422
 
+
+@pytest.mark.asyncio
+async def test_key_roles_owner_vs_member_and_last_owner_protection(cp_app: Any) -> None:
+    transport = ASGITransport(app=cp_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        ws = (await client.post("/api/workspaces", json={"name": "RBAC WS"})).json()
+        owner_hdr = {"Authorization": f"Bearer {ws['api_key']}"}
+        admin_hdr = {
+            "Authorization": "Bearer adm_secret_test_key",
+            "X-Tenant-Id": ws["tenant_id"],
+        }
+
+        keys_initial = (await client.get("/api/keys", headers=owner_hdr)).json()
+        assert len(keys_initial) == 1
+        owner_key_id = keys_initial[0]["id"]
+        assert keys_initial[0]["role"] == "owner"
+
+        # Owner cannot revoke the last active owner key (nor can admin).
+        last_owner_self = await client.delete(f"/api/keys/{owner_key_id}", headers=owner_hdr)
+        assert last_owner_self.status_code == 400
+        last_owner_admin = await client.delete(f"/api/keys/{owner_key_id}", headers=admin_hdr)
+        assert last_owner_admin.status_code == 400
+
+        # Owner mints a child key -> defaults to role="member".
+        child = await client.post(
+            "/api/keys",
+            json={"rpm_limit": 30, "daily_budget_usd": 2.0},
+            headers=owner_hdr,
+        )
+        assert child.status_code == 201
+        child_data = child.json()
+        assert child_data["role"] == "member"
+        member_hdr = {"Authorization": f"Bearer {child_data['api_key']}"}
+
+        # Member cannot mint new keys or revoke the owner key.
+        assert (
+            await client.post(
+                "/api/keys",
+                json={"rpm_limit": 10, "daily_budget_usd": 1.0},
+                headers=member_hdr,
+            )
+        ).status_code == 403
+        assert (
+            await client.delete(f"/api/keys/{owner_key_id}", headers=member_hdr)
+        ).status_code == 403
+
+        # Owner can revoke the member key.
+        revoked = await client.delete(f"/api/keys/{child_data['id']}", headers=owner_hdr)
+        assert revoked.status_code == 200
+        assert revoked.json()["revoked_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_non_ascii_bearer_token_returns_401(cp_app: Any) -> None:
+    transport = ASGITransport(app=cp_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get(
+            "/api/system/status",
+            headers={"Authorization": "Bearer caf\u00e9".encode()},
+        )
+        assert resp.status_code == 401
+
 ```
 
 ### backend/tests/test_health.py
@@ -9280,8 +9448,11 @@ async def test_live_stream_read_error_settles_reservation_once() -> None:
             async for _ in wrapped:
                 pass
         assert reconcile_mock.await_count == 1
+        from app.pipeline.pricing import calculate_cost
+
+        expected_input_cost = calculate_cost("gpt-4o", 10, 0)
         assert reconcile_mock.await_args.args == (
-            ctx["redis"], "t-stream", "2026-12-28", 1.50, 0.0
+            ctx["redis"], "t-stream", "2026-12-28", 1.50, expected_input_cost
         )
 
         # Calling background task afterward must NOT double-settle.
@@ -9295,6 +9466,22 @@ async def test_live_stream_read_error_settles_reservation_once() -> None:
         )
         await bg()
         assert reconcile_mock.await_count == 1
+
+    # Zero input tokens on mid-stream abort keeps the full reservation (no refund to 0.0).
+    reconcile_zero = AsyncMock()
+    ctx_zero = {**ctx, "budget_reservation": ("2026-12-28", 1.50), "budget_settled": False}
+    metrics_zero = StreamMetrics(model_served="gpt-4o", input_tokens=0)
+    with patch("app.routes.proxy.reconcile_daily_budget", new=reconcile_zero):
+        wrapped_zero = _wrap_live_stream(
+            _failing_stream(), ctx_zero, status_code=200, metrics=metrics_zero
+        )
+        with pytest.raises(httpx.ReadError):
+            async for _ in wrapped_zero:
+                pass
+        assert reconcile_zero.await_count == 1
+        assert reconcile_zero.await_args.args == (
+            ctx_zero["redis"], "t-stream", "2026-12-28", 1.50, 1.50
+        )
 
 
 async def test_telemetry_uses_accounting_date(proxy_env: tuple) -> None:
@@ -9386,7 +9573,7 @@ async def test_sandbox_stream_disconnect_settles_reservation(proxy_env: tuple) -
                     pass
     assert reconcile_mock.await_count == 1
     assert reconcile_mock.await_args.args[1:4] == ("ws-sandbox-stream", "2026-12-29", 0.25)
-    assert reconcile_mock.await_args.args[4] == 0.0
+    assert 0.0 < reconcile_mock.await_args.args[4] < 0.25
 
 ```
 
@@ -10217,12 +10404,18 @@ async def test_cors_uses_explicit_methods_and_headers() -> None:
 
 
 def test_redactor_linear_time_paths_and_new_secrets() -> None:
-    # (a) No quadratic backtracking on alternating word/delimiter input.
+    # (a) No quadratic backtracking on alternating word/delimiter or adversarial -eyJ input.
     start = time.perf_counter()
     res_perf = redact_text("a-" * 20000)
     elapsed_ms = (time.perf_counter() - start) * 1000
     assert elapsed_ms < 100.0
     assert res_perf.count == 0
+
+    start = time.perf_counter()
+    res_jwt_perf = redact_text("-eyJ" * 25000)
+    jwt_elapsed_ms = (time.perf_counter() - start) * 1000
+    assert jwt_elapsed_ms < 100.0
+    assert res_jwt_perf.count == 0
 
     # Normal file paths must not be mangled by high-entropy detection.
     path_sample = (
@@ -10234,10 +10427,24 @@ def test_redactor_linear_time_paths_and_new_secrets() -> None:
     assert "/var/lib/aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV/worker.py" in res_path.redacted_text
     assert res_path.count == 0
 
-    # New secret detectors: GitHub PAT, password/passwd assignments, PEM private key.
+    # Normal code with password identifiers must not be corrupted.
+    code_sample = (
+        "def login(user: str, password: str):\n"
+        '    password = request.form["password"]\n'
+        "    if password==None:\n"
+        "        return False\n"
+    )
+    res_code = redact_text(code_sample)
+    assert res_code.redacted_text == code_sample
+    assert res_code.count == 0
+
+    # New secret detectors: GitHub PAT, quoted password/passwd, anchored .env PASSWORD, PEM key.
     gh_pat = "ghp_" + ("aB1cD2eF3gH4" * 3)
     pem_block = "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END RSA PRIVATE KEY-----"
-    sample = f"token={gh_pat} password=SuperSecret99 passwd='AnotherSecret' {pem_block}"
+    sample = (
+        f"DB_PASSWORD=SuperSecret99\n"
+        f"token={gh_pat} passwd='AnotherSecret' {pem_block}"
+    )
     res = redact_text(sample)
     assert gh_pat not in res.redacted_text
     assert "SuperSecret99" not in res.redacted_text
@@ -10245,10 +10452,14 @@ def test_redactor_linear_time_paths_and_new_secrets() -> None:
     assert "MIIEowIBAAK" not in res.redacted_text
     assert REDACTED_API_KEY in res.redacted_text
     assert REDACTED_PASSWORD in res.redacted_text
+    assert "passwd='[REDACTED_PASSWORD]'" in res.redacted_text
+    assert "DB_PASSWORD=[REDACTED_PASSWORD]" in res.redacted_text
     assert REDACTED_PRIVATE_KEY in res.redacted_text
     assert {"API_KEY", "PASSWORD", "PRIVATE_KEY"}.issubset(set(res.tags))
 
-    # tool_calls function arguments must also be redacted.
+    # tool_calls JSON arguments preserve numeric fields as valid JSON while redacting strings.
+    import json
+
     messages = [
         {
             "role": "assistant",
@@ -10259,7 +10470,10 @@ def test_redactor_linear_time_paths_and_new_secrets() -> None:
                     "type": "function",
                     "function": {
                         "name": "send_email",
-                        "arguments": f'{{"to":"alice@example.com","token":"{gh_pat}"}}',
+                        "arguments": (
+                            f'{{"order_id":4111111111111111,'
+                            f'"to":"alice@example.com","token":"{gh_pat}"}}'
+                        ),
                     },
                 }
             ],
@@ -10267,8 +10481,13 @@ def test_redactor_linear_time_paths_and_new_secrets() -> None:
     ]
     redacted, count, tags = _redact_messages(messages)
     fn_args = redacted[0]["tool_calls"][0]["function"]["arguments"]
+    parsed_args = json.loads(fn_args)
+    assert parsed_args["order_id"] == 4111111111111111
+    assert isinstance(parsed_args["order_id"], int)
     assert "alice@example.com" not in fn_args
     assert gh_pat not in fn_args
+    assert parsed_args["to"] == REDACTED_EMAIL
+    assert parsed_args["token"] == REDACTED_API_KEY
     assert count == 2
     assert {"EMAIL", "API_KEY"}.issubset(set(tags))
 

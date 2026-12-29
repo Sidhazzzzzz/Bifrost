@@ -221,6 +221,7 @@ export function PlaygroundPage({
 
   const abortRef = useRef<AbortController | null>(null);
   const settingsRef = useRef<HTMLDivElement | null>(null);
+  const providerKeyInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const shouldAutoScrollRef = useRef<boolean>(true);
@@ -470,6 +471,11 @@ export function PlaygroundPage({
     }
   };
 
+  const openByokSettings = () => {
+    setSettingsOpen(true);
+    window.setTimeout(() => providerKeyInputRef.current?.focus(), 0);
+  };
+
   const xRayProps = {
     headers: inspectedMessage?.headers ?? null,
     modelRequested: inspectedMessage?.modelRequested ?? model,
@@ -493,11 +499,14 @@ export function PlaygroundPage({
         {/* Clean Single-Row 48px Top Bar */}
         <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-hairline bg-surface px-3 sm:px-4">
           <div className="flex min-w-0 items-center gap-2">
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-medium ${
+            <button
+              type="button"
+              onClick={openByokSettings}
+              title="Configure BYOK Live Mode"
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-medium transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong ${
                 isLiveMode
-                  ? "border-amber-600/25 bg-amber-600/10 text-amber-700 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-400"
-                  : "border-emerald-600/25 bg-emerald-600/10 text-emerald-700 dark:border-emerald-500/25 dark:bg-emerald-500/10 dark:text-emerald-400"
+                  ? "border-amber-600/25 bg-amber-600/10 text-amber-700 hover:border-amber-600/50 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-400 dark:hover:border-amber-500/50"
+                  : "border-emerald-600/25 bg-emerald-600/10 text-emerald-700 hover:border-emerald-600/50 dark:border-emerald-500/25 dark:bg-emerald-500/10 dark:text-emerald-400 dark:hover:border-emerald-500/50"
               }`}
             >
               <span
@@ -505,8 +514,15 @@ export function PlaygroundPage({
                   isLiveMode ? "bg-amber-500" : "bg-emerald-500"
                 }`}
               />
-              {isLiveMode ? "LIVE BYOK" : "SANDBOX"}
-            </span>
+              {isLiveMode ? (
+                "LIVE BYOK"
+              ) : (
+                <>
+                  SANDBOX
+                  <span className="hidden sm:inline"> · Use Live Key</span>
+                </>
+              )}
+            </button>
 
             <motion.button
               type="button"
@@ -581,6 +597,19 @@ export function PlaygroundPage({
                 Send multi-turn prompts through the live gateway and inspect every stage in the
                 Pipeline X-Ray rail.
               </p>
+              {!isLiveMode && (
+                <p className="mt-2 max-w-md text-center font-mono text-[11px] text-ink-faint">
+                  Zero-spend Sandbox active —{" "}
+                  <button
+                    type="button"
+                    onClick={openByokSettings}
+                    className="font-medium text-ink underline decoration-hairline-strong underline-offset-2 transition-colors hover:text-positive hover:decoration-positive focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
+                  >
+                    use your own OpenAI/Gemini key (RAM-only)
+                  </button>{" "}
+                  for live responses.
+                </p>
+              )}
 
               {/* 2x2 Starter Cards */}
               <div
@@ -943,6 +972,7 @@ export function PlaygroundPage({
                                 X-Provider-Key
                               </span>
                               <input
+                                ref={providerKeyInputRef}
                                 type="password"
                                 autoComplete="off"
                                 value={providerKey}
