@@ -1,3 +1,4 @@
+import asyncio
 import json
 import socket
 from collections.abc import AsyncIterator
@@ -14,14 +15,23 @@ from app.config import Settings
 from app.db.models import DailyUsage, RequestLog
 from app.db.session import SANDBOX_TENANT_ID, create_engine, create_session_factory, init_db
 from app.main import create_app
-from app.pipeline.pricing import PRICING_REGISTRY, calculate_costs, count_tokens
+from app.pipeline.pricing import (
+    PRICING_REGISTRY,
+    calculate_costs,
+    count_tokens,
+    get_model_pricing,
+)
 from app.pipeline.telemetry import TelemetryRecord, build_genai_attributes
 from app.pipeline.upstream import (
+    CircuitBreaker,
     CircuitBreakerRegistry,
     CircuitOpenError,
     CircuitState,
+    StreamMetrics,
     _pin_url_to_ip,
+    execute_live_json,
     normalize_chat_completions_url,
+    open_live_stream,
 )
 
 EXPECTED_BIFROST_HEADERS = {
@@ -79,8 +89,8 @@ def test_pricing_registry_and_costs() -> None:
     expected = {
         "gpt-4o",
         "gpt-4o-mini",
-        "claude-3-5-sonnet",
-        "claude-3-5-haiku",
+        "claude-sonnet-5-6",
+        "claude-haiku-5-5",
         "gemini-2.5-pro",
         "gemini-2.5-flash",
         "sandbox-frontier",
@@ -92,6 +102,22 @@ def test_pricing_registry_and_costs() -> None:
     baseline, actual = calculate_costs("gpt-4o", "gpt-4o-mini", 1_000_000, 1_000_000, 100_000)
     assert baseline == pytest.approx(3.50)
     assert actual == pytest.approx(0.21)
+
+    # Dated/versioned model IDs resolve via longest prefix, not default gpt-4o.
+    mini_dated = get_model_pricing("gpt-4o-mini-2024-07-18")
+    assert mini_dated.model == "gpt-4o-mini"
+    assert mini_dated.tier == "fast"
+    assert mini_dated.input_per_1m == pytest.approx(0.15)
+    assert mini_dated.output_per_1m == pytest.approx(0.60)
+
+    frontier_dated = get_model_pricing("gpt-4o-2024-11-20")
+    assert frontier_dated.model == "gpt-4o"
+    assert frontier_dated.tier == "frontier"
+
+    sonnet = get_model_pricing("claude-sonnet-5-6")
+    haiku = get_model_pricing("claude-haiku-5-5")
+    assert (sonnet.input_per_1m, sonnet.output_per_1m) == (2.00, 10.00)
+    assert (haiku.input_per_1m, haiku.output_per_1m) == (0.10, 0.50)
 
 
 def test_pin_url_to_ip_preserves_host_and_port() -> None:
@@ -376,9 +402,9 @@ async def test_circuit_breaker_opens_falls_back_and_recovers(proxy_env: tuple) -
 
     # Fallback target succeeds while primary is open.
     fb_provider, fb_model, fb_breaker = await registry.acquire_target(
-        "openai", "gpt-4o", extra_fallbacks=[("anthropic", "claude-3-5-haiku")]
+        "openai", "gpt-4o", extra_fallbacks=[("anthropic", "claude-haiku-5-5")]
     )
-    assert (fb_provider, fb_model) == ("anthropic", "claude-3-5-haiku")
+    assert (fb_provider, fb_model) == ("anthropic", "claude-haiku-5-5")
     await fb_breaker.record_success()
 
     # Cooldown elapses -> HALF_OPEN -> success closes breaker.
@@ -547,3 +573,51 @@ async def test_custom_upstream_failures_do_not_open_global_breaker(proxy_env: tu
     assert global_openai.consecutive_failures == 0
     # Shared provider snapshot must not expose custom upstream hosts.
     assert "openai:flaky-custom.example.com" not in registry.snapshot()
+
+
+async def test_cancelled_error_pre_header_releases_half_open_probe() -> None:
+    clock = _FakeClock()
+    payload = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}
+    target_url = "https://api.openai.com/v1/chat/completions"
+
+    async def _cancel_send(*_args: object, **_kwargs: object) -> httpx.Response:
+        raise asyncio.CancelledError
+
+    fake_client = httpx.AsyncClient()
+    fake_client.send = _cancel_send  # type: ignore[method-assign]
+    try:
+        # Case 1: execute_live_json
+        b1 = CircuitBreaker("openai", failure_threshold=1, cooldown_seconds=10.0, clock=clock)
+        await b1.record_failure()
+        clock.advance(10.0)
+        assert await b1.before_request() is True
+        assert b1.state == CircuitState.HALF_OPEN
+        with pytest.raises(asyncio.CancelledError):
+            await execute_live_json(
+                fake_client, b1, payload=payload, api_key="k", target_url=target_url, pinned_ip=None
+            )
+        assert b1.state == CircuitState.OPEN
+        assert b1._probe_in_flight is False
+
+        # Case 2: open_live_stream
+        b2 = CircuitBreaker("openai", failure_threshold=1, cooldown_seconds=10.0, clock=clock)
+        await b2.record_failure()
+        clock.advance(10.0)
+        assert await b2.before_request() is True
+        assert b2.state == CircuitState.HALF_OPEN
+        metrics = StreamMetrics(model_served="gpt-4o")
+        with pytest.raises(asyncio.CancelledError):
+            await open_live_stream(
+                fake_client,
+                b2,
+                payload=payload,
+                api_key="k",
+                target_url=target_url,
+                pinned_ip=None,
+                metrics=metrics,
+                request_start=0.0,
+            )
+        assert b2.state == CircuitState.OPEN
+        assert b2._probe_in_flight is False
+    finally:
+        await fake_client.aclose()

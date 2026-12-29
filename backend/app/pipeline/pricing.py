@@ -22,11 +22,11 @@ class ModelPricing:
 PRICING_REGISTRY: dict[str, ModelPricing] = {
     "gpt-4o": ModelPricing("gpt-4o", "openai", "frontier", 2.50, 10.00, "o200k_base"),
     "gpt-4o-mini": ModelPricing("gpt-4o-mini", "openai", "fast", 0.15, 0.60, "o200k_base"),
-    "claude-3-5-sonnet": ModelPricing(
-        "claude-3-5-sonnet", "anthropic", "frontier", 3.00, 15.00, "cl100k_base"
+    "claude-sonnet-5-6": ModelPricing(
+        "claude-sonnet-5-6", "anthropic", "frontier", 2.00, 10.00, "cl100k_base"
     ),
-    "claude-3-5-haiku": ModelPricing(
-        "claude-3-5-haiku", "anthropic", "fast", 0.80, 4.00, "cl100k_base"
+    "claude-haiku-5-5": ModelPricing(
+        "claude-haiku-5-5", "anthropic", "fast", 0.10, 0.50, "cl100k_base"
     ),
     "gemini-2.5-pro": ModelPricing(
         "gemini-2.5-pro", "google", "frontier", 1.25, 10.00, "cl100k_base"
@@ -49,8 +49,24 @@ PROVIDER_BASE_URLS: dict[str, str] = {
 DEFAULT_PRICING = PRICING_REGISTRY["gpt-4o"]
 
 
+# Sorted longest-first so dated/versioned IDs (e.g. gpt-4o-mini-2024-07-18) match gpt-4o-mini.
+_SORTED_REGISTRY_KEYS: tuple[str, ...] = tuple(
+    sorted(PRICING_REGISTRY.keys(), key=len, reverse=True)
+)
+
+
+def match_registered_model(model: str) -> ModelPricing | None:
+    if model in PRICING_REGISTRY:
+        return PRICING_REGISTRY[model]
+    lower = model.lower()
+    for key in _SORTED_REGISTRY_KEYS:
+        if lower == key or lower.startswith(f"{key}-") or lower.startswith(f"{key}@"):
+            return PRICING_REGISTRY[key]
+    return None
+
+
 def infer_provider(model: str) -> str:
-    pricing = PRICING_REGISTRY.get(model)
+    pricing = match_registered_model(model)
     if pricing is not None:
         return pricing.provider
     lower = model.lower()
@@ -64,8 +80,9 @@ def infer_provider(model: str) -> str:
 
 
 def get_model_pricing(model: str) -> ModelPricing:
-    if model in PRICING_REGISTRY:
-        return PRICING_REGISTRY[model]
+    matched = match_registered_model(model)
+    if matched is not None:
+        return matched
     provider = infer_provider(model)
     return ModelPricing(
         model=model,

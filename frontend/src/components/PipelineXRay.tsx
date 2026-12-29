@@ -11,12 +11,19 @@ export const PROFILE_THRESHOLDS: Record<BifrostProfile, number> = {
   aggressive: 0.8,
 };
 
-const FAST_MODELS = new Set([
+const FAST_MODEL_PREFIXES = [
   "gpt-4o-mini",
-  "claude-3-5-haiku",
+  "claude-haiku-5-5",
   "gemini-2.5-flash",
   "sandbox-fast",
-]);
+];
+
+function isFastModel(model: string): boolean {
+  const lower = model.toLowerCase();
+  return FAST_MODEL_PREFIXES.some(
+    (prefix) => lower === prefix || lower.startsWith(`${prefix}-`) || lower.startsWith(`${prefix}@`)
+  );
+}
 
 type StageTone = "armed" | "active" | "emerald" | "amber" | "neutral" | "rose";
 
@@ -119,7 +126,7 @@ export function PipelineXRay({
       ? (Number(headers.similarity) * 100).toFixed(1)
       : null;
   const servedTier = headers?.modelServed
-    ? FAST_MODELS.has(headers.modelServed)
+    ? isFastModel(headers.modelServed)
       ? "fast"
       : "frontier"
     : null;

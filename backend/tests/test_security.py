@@ -28,11 +28,14 @@ from app.db.session import (
 )
 from app.main import _scrub_sensitive_headers, create_app
 from app.pipeline.guard import (
+    BUDGET_TTL_SECONDS,
     MAX_BODY_SIZE_BYTES,
     AuthContext,
     authenticate_api_key,
     check_daily_budget,
     check_rate_limit,
+    reconcile_daily_budget,
+    reserve_daily_budget,
     validate_upstream_url,
 )
 from app.pipeline.redactor import (
@@ -551,3 +554,81 @@ async def test_anonymous_sandbox_rate_limit_scoped_by_ip() -> None:
         "bf:rl:ip:sandbox:203.0.113.5",
         "bf:rl:ip:sandbox:198.51.100.7",
     ]
+
+
+async def test_effective_budget_cap_and_atomic_redis_reservation(
+    db_session: AsyncSession,
+) -> None:
+    tenant = Tenant(name="Capped Co", daily_budget_usd=2.0)
+    db_session.add(tenant)
+    await db_session.flush()
+    raw_key, key_prefix, key_hash = generate_virtual_key()
+    db_session.add(
+        ApiKey(
+            tenant_id=tenant.id,
+            key_prefix=key_prefix,
+            key_hash=key_hash,
+            daily_budget_usd=10.0,  # exceeds tenant cap of 2.0
+        )
+    )
+    await db_session.commit()
+
+    auth = await authenticate_api_key(
+        f"Bearer {raw_key}", session=db_session, sandbox_mode=False
+    )
+    # Effective cap must be min(tenant, key).
+    assert auth.daily_budget_usd == pytest.approx(2.0)
+
+    store: dict[str, float] = {}
+    expiries: dict[str, int] = {}
+
+    class _BudgetRedis:
+        async def set(
+            self, key: str, value: str, ex: int | None = None, nx: bool = False
+        ) -> bool:
+            if nx and key in store:
+                return False
+            store[key] = float(value)
+            if ex is not None:
+                expiries[key] = ex
+            return True
+
+        async def incrbyfloat(self, key: str, amount: float) -> float:
+            store[key] = store.get(key, 0.0) + amount
+            return store[key]
+
+        async def expire(self, key: str, seconds: int) -> bool:
+            expiries[key] = seconds
+            return True
+
+    fake_redis = _BudgetRedis()
+    now = datetime(2026, 12, 28, 12, 0, 0, tzinfo=UTC)
+    key = f"bf:budget:{tenant.id}:2026-12-28"
+
+    res = await reserve_daily_budget(fake_redis, auth, 1.25, db_spent_usd=0.50, now=now)
+    assert res == ("2026-12-28", 1.25)
+    assert store[key] == pytest.approx(1.75)
+    assert expiries[key] == BUDGET_TTL_SECONDS
+
+    # Second concurrent request exceeding 2.00 must raise 429 and roll back.
+    with pytest.raises(HTTPException) as exc:
+        await reserve_daily_budget(fake_redis, auth, 0.50, db_spent_usd=0.50, now=now)
+    assert exc.value.status_code == 429
+    assert store[key] == pytest.approx(1.75)
+
+    # Reconcile actual spend (0.25) < reserved (1.25) -> releases 1.00 delta.
+    await reconcile_daily_budget(fake_redis, tenant.id, "2026-12-28", 1.25, 0.25)
+    assert store[key] == pytest.approx(0.75)
+
+    # Reconcile on error/abort (actual = 0.0) releases full reservation.
+    r2 = await reserve_daily_budget(fake_redis, auth, 0.50, now=now)
+    assert r2 is not None
+    assert store[key] == pytest.approx(1.25)
+    await reconcile_daily_budget(fake_redis, tenant.id, r2[0], r2[1], 0.0)
+    assert store[key] == pytest.approx(0.75)
+
+    # Redis unreachable fails open cleanly.
+    down = AsyncMock()
+    down.incrbyfloat.side_effect = ConnectionError("redis down")
+    assert await reserve_daily_budget(down, auth, 0.50, now=now) is None
+    assert await reserve_daily_budget(None, auth, 0.50, now=now) is None

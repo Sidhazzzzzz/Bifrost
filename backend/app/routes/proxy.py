@@ -21,8 +21,16 @@ from app.pipeline.guard import (
     check_daily_budget,
     check_rate_limit,
     extract_client_ip,
+    reconcile_daily_budget,
+    reserve_daily_budget,
 )
-from app.pipeline.pricing import calculate_costs, count_messages_tokens, infer_provider, list_models
+from app.pipeline.pricing import (
+    calculate_cost,
+    calculate_costs,
+    count_messages_tokens,
+    infer_provider,
+    list_models,
+)
 from app.pipeline.redactor import redact_text
 from app.pipeline.router import ComplexityRouter
 from app.pipeline.telemetry import TelemetryRecord, persist_request_telemetry
@@ -39,6 +47,18 @@ from app.pipeline.upstream import (
 )
 
 router = APIRouter(prefix="/v1", tags=["proxy"])
+DEFAULT_RESERVE_OUTPUT_TOKENS = 1024
+_CACHE_SCOPE_KEYS = (
+    "temperature",
+    "top_p",
+    "presence_penalty",
+    "frequency_penalty",
+    "max_tokens",
+    "max_completion_tokens",
+    "response_format",
+    "stop",
+    "seed",
+)
 BIFROST_EXPOSED_HEADERS = [
     "X-Bifrost-Trace-Id", "X-Bifrost-Mode", "X-Bifrost-Cache", "X-Bifrost-Similarity",
     "X-Bifrost-Model-Served", "X-Bifrost-Tokens-Saved", "X-Bifrost-Cost-Saved-Usd",
@@ -171,6 +191,13 @@ async def _finalize_and_persist(
         )
         if is_cache_hit:
             cost_actual = 0.0
+    reservation = ctx.get("budget_reservation")
+    if reservation is not None:
+        res_date, res_amount = reservation
+        settled = 0.0 if (status_code >= 400 or not stream_completed) else cost_actual
+        await reconcile_daily_budget(
+            ctx.get("redis"), ctx["tenant_id"], res_date, res_amount, settled
+        )
     cache: SemanticCache | None = ctx["cache"]
     if (
         not is_cache_hit and not ctx["bypass"] and not ctx["is_anon_byok"]
@@ -244,16 +271,15 @@ async def chat_completions(
     profile = (x_bifrost_profile or "balanced").strip().lower() or "balanced"
     timings: dict[str, float] = {}
 
+    redis_client = getattr(request.app.state, "redis", None)
     t0 = time.perf_counter()
     client_ip = extract_client_ip(request)
     async with session_factory() as session:
         auth = await authenticate_api_key(
             authorization, session=session, sandbox_mode=cfg.SANDBOX_MODE
         )
-        await check_rate_limit(
-            getattr(request.app.state, "redis", None), auth, client_ip=client_ip
-        )
-        await check_daily_budget(session, auth)
+        await check_rate_limit(redis_client, auth, client_ip=client_ip)
+        db_spent_usd = await check_daily_budget(session, auth)
     timings["guard_ms"] = round((time.perf_counter() - t0) * 1000, 2)
 
     t0 = time.perf_counter()
@@ -279,15 +305,18 @@ async def chat_completions(
     stream_opts = getattr(body, "stream_options", None)
     include_usage = isinstance(stream_opts, dict) and bool(stream_opts.get("include_usage"))
     cache: SemanticCache | None = getattr(request.app.state, "cache", None)
-    cache_params = {
-        k: getattr(body, k, None) for k in ("max_tokens", "response_format", "stop", "seed")
-    }
+    cache_params = {k: getattr(body, k, None) for k in _CACHE_SCOPE_KEYS}
+    tools_arg = getattr(body, "tools", None)
+    tool_choice_arg = getattr(body, "tool_choice", None)
+    functions_arg = getattr(body, "functions", None)
+    function_call_arg = getattr(body, "function_call", None)
     bypass = (
         custom_upstream is not None
         or is_anon_byok
         or should_bypass_cache(
             temperature=getattr(body, "temperature", None), n=getattr(body, "n", None),
-            tools=getattr(body, "tools", None), tool_choice=getattr(body, "tool_choice", None),
+            tools=tools_arg, tool_choice=tool_choice_arg,
+            functions=functions_arg, function_call=function_call_arg,
             bypass_header=x_bifrost_cache_bypass,
         )
     )
@@ -307,6 +336,7 @@ async def chat_completions(
 
     ctx: dict[str, Any] = {
         "session_factory": session_factory, "cache": cache, "bypass": bypass, "mode": mode,
+        "redis": redis_client, "budget_reservation": None,
         "upstream_host": upstream_host, "is_anon_byok": is_anon_byok,
         "trace_id": trace_id, "tenant_id": auth.tenant_id, "model_requested": body.model,
         "cache_status": cache_status, "profile": profile, "similarity_score": similarity,
@@ -346,11 +376,16 @@ async def chat_completions(
 
     model_served = body.model
     router_engine: ComplexityRouter | None = getattr(request.app.state, "router", None)
+    router_tools = (
+        tools_arg
+        or functions_arg
+        or (tool_choice_arg if tool_choice_arg is not None else None)
+        or (function_call_arg if function_call_arg is not None else None)
+    )
     t0 = time.perf_counter()
     if router_engine is not None:
-        tools_arg = getattr(body, "tools", None)
         if miss_vector is None and router_engine.needs_embedding(
-            model_requested=body.model, tools=tools_arg, route_mode=x_bifrost_route
+            model_requested=body.model, tools=router_tools, route_mode=x_bifrost_route
         ):
             embedder = getattr(request.app.state, "embedder", None)
             q_text = _embedding_query_text(redacted_messages)
@@ -359,7 +394,7 @@ async def chat_completions(
                 ctx["miss_vector"] = miss_vector
         decision = await router_engine.route(
             miss_vector, redacted_messages, model_requested=body.model,
-            profile=profile, tools=tools_arg, route_mode=x_bifrost_route,
+            profile=profile, tools=router_tools, route_mode=x_bifrost_route,
             token_count=tokens_in_orig,
         )
         model_served = decision.model_served
@@ -381,8 +416,20 @@ async def chat_completions(
         ctx["diff_payload"] = {**comp.diff_payload, "redaction_tags": redaction_tags}
     ctx["overhead_ms"] = (time.perf_counter() - req_start) * 1000
     provider = "sandbox" if mode == "sandbox" else infer_provider(model_served)
+    max_out_raw = getattr(body, "max_completion_tokens", None)
+    if not isinstance(max_out_raw, int) or max_out_raw <= 0:
+        max_out_raw = getattr(body, "max_tokens", None)
+    est_out = (
+        max_out_raw
+        if isinstance(max_out_raw, int) and max_out_raw > 0
+        else DEFAULT_RESERVE_OUTPUT_TOKENS
+    )
+    est_cost_usd = calculate_cost(model_served, comp.tokens_in_sent, est_out)
 
     if mode == "sandbox":
+        ctx["budget_reservation"] = await reserve_daily_budget(
+            redis_client, auth, est_cost_usd, db_spent_usd=db_spent_usd
+        )
         t0 = time.perf_counter()
         if body.stream:
             m = StreamMetrics(model_served=model_served, input_tokens=comp.tokens_in_sent)
@@ -434,6 +481,9 @@ async def chat_completions(
             status_code=503, detail=str(exc), headers={"Retry-After": str(exc.retry_after_s)}
         ) from exc
 
+    ctx["budget_reservation"] = await reserve_daily_budget(
+        redis_client, auth, est_cost_usd, db_spent_usd=db_spent_usd
+    )
     client = _http_client(request, pinned_ip=pinned_ip)
     payload = {
         **body.model_dump(exclude_none=True),
@@ -441,6 +491,14 @@ async def chat_completions(
         "messages": comp.messages,
     }
     t0 = time.perf_counter()
+
+    async def _release_reservation() -> None:
+        reservation = ctx.get("budget_reservation")
+        if reservation is not None:
+            ctx["budget_reservation"] = None
+            await reconcile_daily_budget(
+                redis_client, auth.tenant_id, reservation[0], reservation[1], 0.0
+            )
 
     if body.stream:
         m = StreamMetrics(model_served=model_served, input_tokens=comp.tokens_in_sent)
@@ -450,7 +508,11 @@ async def chat_completions(
                 pinned_ip=pinned_ip, metrics=m, request_start=req_start,
             )
         except UpstreamError as exc:
+            await _release_reservation()
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        except BaseException:
+            await _release_reservation()
+            raise
         stream_saved_usd = 0.0
         if status_code < 400:
             cb, ca = calculate_costs(
@@ -460,6 +522,7 @@ async def chat_completions(
         hdr = _headers(ctx, model=model_served, saved_tok=comp.tokens_saved,
                        saved_usd=stream_saved_usd, stream=not isinstance(out, dict))
         if isinstance(out, dict):
+            await _release_reservation()
             return JSONResponse(status_code=status_code, content=out, headers=hdr)
         return StreamingResponse(
             out, status_code=status_code, media_type="text/event-stream", headers=hdr,
@@ -473,7 +536,11 @@ async def chat_completions(
             target_url=target_url, pinned_ip=pinned_ip,
         )
     except UpstreamError as exc:
+        await _release_reservation()
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    except BaseException:
+        await _release_reservation()
+        raise
 
     timings["upstream_ms"] = round((time.perf_counter() - t0) * 1000, 2)
     total_ms = (time.perf_counter() - req_start) * 1000

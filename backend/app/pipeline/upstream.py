@@ -482,6 +482,9 @@ async def execute_live_json(
     )
     try:
         response = await client.send(request)
+    except asyncio.CancelledError:
+        breaker.release_probe_nowait()
+        raise
     except httpx.TimeoutException as exc:
         await breaker.record_failure()
         raise UpstreamError(504, "Upstream provider timed out") from exc
@@ -572,6 +575,9 @@ async def open_live_stream(
     )
     try:
         response = await client.send(request, stream=True)
+    except asyncio.CancelledError:
+        breaker.release_probe_nowait()
+        raise
     except httpx.TimeoutException as exc:
         await breaker.record_failure()
         raise UpstreamError(504, "Upstream provider timed out") from exc

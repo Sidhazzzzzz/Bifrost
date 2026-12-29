@@ -8,7 +8,12 @@ from typing import Any
 import structlog
 
 from app.pipeline.embedder import EMBEDDING_DIM
-from app.pipeline.pricing import PRICING_REGISTRY, get_model_pricing, infer_provider
+from app.pipeline.pricing import (
+    PRICING_REGISTRY,
+    get_model_pricing,
+    infer_provider,
+    match_registered_model,
+)
 
 FEATURE_VERSION = "v1"
 STRUCTURAL_FEATURE_NAMES: tuple[str, ...] = (
@@ -221,10 +226,11 @@ def build_feature_vector(
 
 
 def resolve_tier_model(model_requested: str, tier: str) -> str:
-    """Map a registered model to its provider's fast or frontier counterpart."""
-    if model_requested not in PRICING_REGISTRY:
+    """Map a registered model (including dated prefixes) to its provider tier counterpart."""
+    matched = match_registered_model(model_requested)
+    if matched is None:
         return model_requested
-    provider = infer_provider(model_requested)
+    provider = infer_provider(matched.model)
     return _PROVIDER_TIER_MODELS.get((provider, tier), model_requested)
 
 
@@ -238,8 +244,9 @@ def decide_route(
 ) -> RoutingDecision:
     """Pure routing policy applying pinned override, tools guard, and confidence band."""
     pinned = (route_mode or "").strip().lower() == "pinned"
+    matched = match_registered_model(model_requested)
     pricing = get_model_pricing(model_requested)
-    is_registered_fast = model_requested in PRICING_REGISTRY and pricing.tier == "fast"
+    is_registered_fast = matched is not None and matched.tier == "fast"
 
     if pinned:
         return RoutingDecision(
@@ -381,8 +388,8 @@ class ComplexityRouter:
             return False
         if tools:
             return False
-        pricing = get_model_pricing(model_requested)
-        if model_requested in PRICING_REGISTRY and pricing.tier == "fast":
+        matched = match_registered_model(model_requested)
+        if matched is not None and matched.tier == "fast":
             return False
         return True
 

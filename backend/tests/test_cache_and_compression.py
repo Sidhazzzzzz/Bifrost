@@ -304,6 +304,20 @@ async def test_cache_bypass_conditions(cache_env: tuple) -> None:
     )
     assert r_tools.headers["X-Bifrost-Cache"] == "BYPASS"
 
+    r_funcs = await client.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={**base, "functions": [{"name": "get_weather"}]},
+    )
+    assert r_funcs.headers["X-Bifrost-Cache"] == "BYPASS"
+
+    r_fc = await client.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={**base, "function_call": {"name": "get_weather"}},
+    )
+    assert r_fc.headers["X-Bifrost-Cache"] == "BYPASS"
+
     r_n = await client.post(
         "/v1/chat/completions", headers=headers, json={**base, "n": 2}
     )
@@ -664,3 +678,150 @@ def test_compressor_preserves_tool_history_and_python_indentation() -> None:
     assert "\n    if a > 0:\n" in out
     assert "\n        return a + b\n" in out
     assert "\n    return b" in out
+
+
+async def test_l2_eviction_during_embed_does_not_raise_key_error(cache_env: tuple) -> None:
+    _, _, _, _, cache, _, _ = cache_env
+    messages = [{"role": "user", "content": "Explain raft leader election"}]
+    completion = {
+        "id": "chatcmpl-evict",
+        "object": "chat.completion",
+        "model": "gpt-4o",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "Raft reply"},
+                "finish_reason": "stop",
+            }
+        ],
+    }
+    await cache.store(
+        tenant_id="tenant-evict",
+        model_requested="gpt-4o",
+        profile="balanced",
+        messages=messages,
+        completion=completion,
+        model_served="gpt-4o",
+        tokens_out=2,
+    )
+    orig_embed = cache._embedder.embed
+
+    async def _evicting_embed(text: str):
+        vec = await orig_embed(text)
+        # Simulate concurrent LRU eviction of both per-tenant ring and global LRU.
+        cache._l2.pop("tenant-evict", None)
+        cache._global_lru.clear()
+        return vec
+
+    cache._embedder.embed = _evicting_embed
+    try:
+        res = await cache.lookup(
+            tenant_id="tenant-evict",
+            model_requested="gpt-4o",
+            profile="balanced",
+            messages=[{"role": "user", "content": "Explain raft leader election!"}],
+        )
+    finally:
+        cache._embedder.embed = orig_embed
+    assert res.status in {"L2_SEMANTIC", "MISS"}
+
+
+async def test_multimodal_images_skip_l2_semantic_cache(cache_env: tuple) -> None:
+    _, client, _, _, _, key_a, _ = cache_env
+    hdrs = {"Authorization": f"Bearer {key_a}"}
+    img1 = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What is shown in this image?"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}},
+            ],
+        }
+    ]
+    img2 = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What is shown in this image?"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/dog.png"}},
+            ],
+        }
+    ]
+    r1 = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={"model": "sandbox-frontier", "messages": img1},
+    )
+    assert r1.headers["X-Bifrost-Cache"] == "MISS"
+
+    # Different image with identical text caption must NOT hit L2 semantic cache.
+    r2 = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={"model": "sandbox-frontier", "messages": img2},
+    )
+    assert r2.headers["X-Bifrost-Cache"] == "MISS"
+
+    # Exact same image + caption still hits L1 exact cache.
+    r3 = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={"model": "sandbox-frontier", "messages": img1},
+    )
+    assert r3.headers["X-Bifrost-Cache"] == "L1_EXACT"
+
+
+async def test_cache_scope_separates_sampling_params(cache_env: tuple) -> None:
+    _, client, _, _, _, key_a, _ = cache_env
+    hdrs = {"Authorization": f"Bearer {key_a}"}
+    base = {
+        "model": "sandbox-frontier",
+        "messages": [{"role": "user", "content": "List three prime numbers."}],
+    }
+    r1 = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={**base, "top_p": 0.9, "max_completion_tokens": 64, "temperature": 0.1},
+    )
+    assert r1.headers["X-Bifrost-Cache"] == "MISS"
+
+    r_top_p = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={**base, "top_p": 0.5, "max_completion_tokens": 64, "temperature": 0.1},
+    )
+    assert r_top_p.headers["X-Bifrost-Cache"] == "MISS"
+
+    r_mct = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={**base, "top_p": 0.9, "max_completion_tokens": 128, "temperature": 0.1},
+    )
+    assert r_mct.headers["X-Bifrost-Cache"] == "MISS"
+
+    r_temp = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={**base, "top_p": 0.9, "max_completion_tokens": 64, "temperature": 0.2},
+    )
+    assert r_temp.headers["X-Bifrost-Cache"] == "MISS"
+
+    r_pen = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={
+            **base,
+            "top_p": 0.9,
+            "max_completion_tokens": 64,
+            "temperature": 0.1,
+            "presence_penalty": 0.5,
+        },
+    )
+    assert r_pen.headers["X-Bifrost-Cache"] == "MISS"
+
+    r_same = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={**base, "top_p": 0.9, "max_completion_tokens": 64, "temperature": 0.1},
+    )
+    assert r_same.headers["X-Bifrost-Cache"] == "L1_EXACT"

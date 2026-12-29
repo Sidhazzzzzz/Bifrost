@@ -38,11 +38,11 @@ const MODEL_OPTIONS: SelectOption<string>[] = [
     hint: "Frontier · $2.50 / $10.00 per 1M · fast → gpt-4o-mini",
   },
   {
-    value: "claude-3-5-sonnet",
-    label: "claude-3-5-sonnet",
+    value: "claude-sonnet-5-6",
+    label: "claude-sonnet-5-6",
     badge: "Anthropic",
     badgeTone: "neutral",
-    hint: "Frontier · $3.00 / $15.00 per 1M · fast → haiku",
+    hint: "Frontier · $2.00 / $10.00 per 1M · fast → claude-haiku-5-5",
   },
   {
     value: "gemini-2.5-pro",
