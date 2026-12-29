@@ -14,6 +14,7 @@ import {
 import { AnimatePresence, motion } from "motion/react";
 import { createKey, getKeys, revokeKey, type ApiKeyItem } from "../lib/api";
 import { formatDateTime, formatUsd } from "../lib/format";
+import { useWorkspace } from "../lib/workspace";
 import { useToast } from "../components/Toast";
 
 interface KeysPageProps {
@@ -21,6 +22,7 @@ interface KeysPageProps {
 }
 
 export function KeysPage({ onOpenGuide }: KeysPageProps) {
+  const { workspace } = useWorkspace();
   const { toast } = useToast();
   const [keys, setKeys] = useState<ApiKeyItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -260,15 +262,25 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
             ) : (
               keys.map((k) => {
                 const active = k.revoked_at === null;
+                const isActiveWorkspaceKey = Boolean(
+                  workspace.apiKey && workspace.apiKey.startsWith(`${k.key_prefix}_`)
+                );
                 const confirming = confirmRevokeId === k.id;
                 const revoking = revokingId === k.id;
 
                 return (
                   <tr key={k.id} className="transition-colors hover:bg-subtle/50">
                     <td className="px-5 py-3 lg:pl-7">
-                      <code className="inline-flex items-center rounded-md border border-hairline bg-canvas px-2 py-1 font-mono text-[11px] text-ink">
-                        {k.key_prefix}_••••
-                      </code>
+                      <div className="inline-flex items-center gap-2">
+                        <code className="inline-flex items-center rounded-md border border-hairline bg-canvas px-2 py-1 font-mono text-[11px] text-ink">
+                          {k.key_prefix}_••••
+                        </code>
+                        {isActiveWorkspaceKey && (
+                          <span className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-700 dark:text-amber-400">
+                            In use
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-3 py-3">
                       {active ? (
@@ -297,7 +309,17 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
                     </td>
                     <td className="px-5 py-3 text-right lg:pr-7">
                       {active ? (
-                        confirming ? (
+                        isActiveWorkspaceKey ? (
+                          <button
+                            type="button"
+                            disabled
+                            title="Active workspace key — switch workspaces before revoking to avoid lockout"
+                            aria-label="Cannot revoke active workspace key"
+                            className="cursor-not-allowed rounded-md px-2.5 py-1 font-mono text-[11px] font-medium text-ink-faint opacity-60"
+                          >
+                            Revoke
+                          </button>
+                        ) : confirming ? (
                           <div className="inline-flex items-center gap-1.5">
                             <button
                               type="button"

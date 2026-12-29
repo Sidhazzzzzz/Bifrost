@@ -201,6 +201,31 @@ export function extractBifrostHeaders(headers: Headers): BifrostHeaders {
   };
 }
 
+function extractErrorDetail(data: unknown, fallback: string): string {
+  if (!data || typeof data !== "object") return fallback;
+  const record = data as { detail?: unknown; error?: { message?: unknown } };
+  if (typeof record.detail === "string" && record.detail.trim()) {
+    return record.detail;
+  }
+  if (Array.isArray(record.detail)) {
+    const msgs = record.detail
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object" && "msg" in item) {
+          const msg = (item as { msg?: unknown }).msg;
+          return typeof msg === "string" ? msg : null;
+        }
+        return null;
+      })
+      .filter((m): m is string => Boolean(m && m.trim()));
+    if (msgs.length > 0) return msgs.join("; ");
+  }
+  if (typeof record.error?.message === "string" && record.error.message.trim()) {
+    return record.error.message;
+  }
+  return fallback;
+}
+
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE_URL}${path}`, {
     ...init,
@@ -213,8 +238,8 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
-      const data = (await res.json()) as { detail?: string };
-      if (data?.detail) detail = data.detail;
+      const data: unknown = await res.json();
+      detail = extractErrorDetail(data, detail);
     } catch {
       // Keep status text fallback when response body is not JSON.
     }
@@ -242,8 +267,8 @@ export function getRequests(filters: RequestFilters = {}): Promise<RequestListRe
   return fetchJson(`/api/requests?${params.toString()}`);
 }
 
-export function getRequestDetail(traceId: string): Promise<TraceRecord> {
-  return fetchJson(`/api/requests/${encodeURIComponent(traceId)}`);
+export function getRequestDetail(traceId: string, signal?: AbortSignal): Promise<TraceRecord> {
+  return fetchJson(`/api/requests/${encodeURIComponent(traceId)}`, { signal });
 }
 
 export function getKeys(): Promise<ApiKeyItem[]> {
@@ -261,6 +286,26 @@ export function revokeKey(keyId: string): Promise<ApiKeyItem> {
   return fetchJson(`/api/keys/${encodeURIComponent(keyId)}`, {
     method: "DELETE",
   });
+}
+
+export async function verifyWorkspaceKey(apiKey: string): Promise<{ tenant_id: string }> {
+  const res = await fetch(`${API_BASE_URL}/api/metrics/overview?days=1`, {
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey.trim()}`,
+    },
+  });
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const data: unknown = await res.json();
+      detail = extractErrorDetail(data, detail);
+    } catch {
+      // Keep status text fallback when response body is not JSON.
+    }
+    throw new Error(detail);
+  }
+  return (await res.json()) as { tenant_id: string };
 }
 
 export function createWorkspace(name: string): Promise<CreateWorkspaceResponse> {
@@ -327,13 +372,15 @@ export async function runChatCompletion(
   });
 
   const bifrostHeaders = extractBifrostHeaders(res.headers);
-  callbacks.onHeaders(bifrostHeaders);
+  if (res.ok || bifrostHeaders.traceId) {
+    callbacks.onHeaders(bifrostHeaders);
+  }
 
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
-      const err = (await res.json()) as { detail?: string; error?: { message?: string } };
-      detail = err?.detail || err?.error?.message || detail;
+      const err: unknown = await res.json();
+      detail = extractErrorDetail(err, detail);
     } catch {
       // Keep status code error.
     }
@@ -358,6 +405,44 @@ export async function runChatCompletion(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let sawDone = false;
+
+  const processLine = (rawLine: string): boolean => {
+    const line = rawLine.trim();
+    if (!line.startsWith("data:")) return false;
+    const payload = line.slice(5).trim();
+    if (!payload) return false;
+    if (payload === "[DONE]") {
+      sawDone = true;
+      return true;
+    }
+
+    let parsed: {
+      error?: { message?: string } | string;
+      choices?: Array<{ delta?: { content?: string } }>;
+    } | null = null;
+    try {
+      parsed = JSON.parse(payload) as {
+        error?: { message?: string } | string;
+        choices?: Array<{ delta?: { content?: string } }>;
+      };
+    } catch {
+      // Ignore malformed keepalive/partial SSE frames.
+      return false;
+    }
+
+    if (parsed?.error) {
+      const errMsg =
+        typeof parsed.error === "string"
+          ? parsed.error
+          : parsed.error.message || "Streaming request failed";
+      throw new Error(errMsg);
+    }
+
+    const delta = parsed?.choices?.[0]?.delta?.content;
+    if (delta) callbacks.onChunk(delta);
+    return false;
+  };
 
   try {
     while (true) {
@@ -368,26 +453,20 @@ export async function runChatCompletion(
       buffer = lines.pop() ?? "";
 
       for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith("data:")) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === "[DONE]") {
-          if (payload === "[DONE]") {
-            callbacks.onDone();
-            return;
-          }
-          continue;
-        }
-        try {
-          const parsed = JSON.parse(payload) as {
-            choices?: Array<{ delta?: { content?: string } }>;
-          };
-          const delta = parsed.choices?.[0]?.delta?.content;
-          if (delta) callbacks.onChunk(delta);
-        } catch {
-          // Ignore malformed keepalive/partial SSE frames.
+        if (processLine(rawLine)) {
+          callbacks.onDone();
+          return;
         }
       }
+    }
+
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      processLine(buffer);
+    }
+
+    if (!sawDone) {
+      throw new Error("Stream ended unexpectedly before completion");
     }
     callbacks.onDone();
   } finally {

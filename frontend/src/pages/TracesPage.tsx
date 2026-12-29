@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
   ChevronLeft,
@@ -68,6 +68,24 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<TraceRecord | null>(null);
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
+  const detailAbortRef = useRef<AbortController | null>(null);
+  const detailSeqRef = useRef<number>(0);
+
+  const closeDetail = useCallback(() => {
+    detailSeqRef.current += 1;
+    detailAbortRef.current?.abort();
+    detailAbortRef.current = null;
+    setDetailLoading(false);
+    setSelected(null);
+  }, []);
+
+  useEffect(
+    () => () => {
+      detailSeqRef.current += 1;
+      detailAbortRef.current?.abort();
+    },
+    []
+  );
 
   const load = useCallback(
     async (notify = false) => {
@@ -102,11 +120,11 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
   useEffect(() => {
     if (!selected) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setSelected(null);
+      if (e.key === "Escape") closeDetail();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selected]);
+  }, [selected, closeDetail]);
 
   const filteredItems = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -125,15 +143,25 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
   );
 
   const openDetail = async (trace: TraceRecord) => {
+    const seq = ++detailSeqRef.current;
+    detailAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
+
     setSelected(trace);
     setDetailLoading(true);
     try {
-      const fresh = await getRequestDetail(trace.trace_id);
-      setSelected(fresh);
+      const fresh = await getRequestDetail(trace.trace_id, controller.signal);
+      if (seq === detailSeqRef.current && !controller.signal.aborted) {
+        setSelected(fresh);
+      }
     } catch {
-      // Keep row snapshot already shown.
+      // Keep row snapshot already shown (or ignore abort/stale errors).
     } finally {
-      setDetailLoading(false);
+      if (seq === detailSeqRef.current) {
+        detailAbortRef.current = null;
+        setDetailLoading(false);
+      }
     }
   };
 
@@ -455,7 +483,7 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.16 }}
-              onClick={() => setSelected(null)}
+              onClick={closeDetail}
               className="absolute inset-0 bg-black/50"
             />
             <motion.aside
@@ -511,7 +539,7 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setSelected(null)}
+                  onClick={closeDetail}
                   className="rounded p-1 text-ink-faint transition-colors hover:bg-subtle hover:text-ink"
                   aria-label="Close trace detail"
                 >
