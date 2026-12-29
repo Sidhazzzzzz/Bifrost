@@ -60,6 +60,7 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
   const [offset, setOffset] = useState<number>(0);
 
   const [query, setQuery] = useState<string>("");
+  const [debouncedQuery, setDebouncedQuery] = useState<string>("");
   const [cacheFilter, setCacheFilter] = useState<string>("");
   const [profileFilter, setProfileFilter] = useState<string>("");
   const [escalatedOnly, setEscalatedOnly] = useState<boolean>(false);
@@ -87,6 +88,16 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
     []
   );
 
+  useEffect(() => {
+    const trimmed = query.trim().slice(0, 120);
+    if (trimmed === debouncedQuery) return;
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(trimmed);
+      setOffset(0);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [query, debouncedQuery]);
+
   const load = useCallback(
     async (notify = false) => {
       setLoading(true);
@@ -98,6 +109,7 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
           cache_status: cacheFilter || undefined,
           profile: profileFilter || undefined,
           escalated: escalatedOnly ? true : undefined,
+          q: debouncedQuery || undefined,
         });
         setItems(res.items);
         setTotal(res.total);
@@ -110,7 +122,7 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
         setLoading(false);
       }
     },
-    [offset, cacheFilter, profileFilter, escalatedOnly, toast]
+    [offset, cacheFilter, profileFilter, escalatedOnly, debouncedQuery, toast]
   );
 
   useEffect(() => {
@@ -126,20 +138,9 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selected, closeDetail]);
 
-  const filteredItems = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return items;
-    return items.filter(
-      (r) =>
-        r.trace_id.toLowerCase().includes(q) ||
-        r.model_requested.toLowerCase().includes(q) ||
-        r.model_served.toLowerCase().includes(q)
-    );
-  }, [items, query]);
-
   const maxOverheadMs = useMemo(
-    () => Math.max(1, ...filteredItems.map((r) => r.overhead_ms || 0)),
-    [filteredItems]
+    () => Math.max(1, ...items.map((r) => r.overhead_ms || 0)),
+    [items]
   );
 
   const openDetail = async (trace: TraceRecord) => {
@@ -229,15 +230,20 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
           <input
             type="text"
             value={query}
+            maxLength={120}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter trace ID or model…"
+            placeholder="Search trace ID, model, or cache…"
             className="input-field w-full py-1 pl-8 pr-7 font-mono text-xs"
-            aria-label="Search traces by ID or model"
+            aria-label="Search traces by ID, model, or cache status"
           />
           {query && (
             <button
               type="button"
-              onClick={() => setQuery("")}
+              onClick={() => {
+                setQuery("");
+                setDebouncedQuery("");
+                setOffset(0);
+              }}
               className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-faint hover:text-ink"
               aria-label="Clear search"
             >
@@ -316,8 +322,8 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
         </motion.button>
 
         <span className="ml-auto font-mono text-[11px] tabular-nums text-ink-faint">
-          {query.trim()
-            ? `${filteredItems.length} matched`
+          {debouncedQuery
+            ? `${pageStart}–${pageEnd} of ${formatNumber(total)} matched`
             : `${pageStart}–${pageEnd} of ${formatNumber(total)}`}
         </span>
       </div>
@@ -344,7 +350,7 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
             </tr>
           </thead>
           <tbody className="divide-y divide-hairline">
-            {filteredItems.length === 0 ? (
+            {items.length === 0 ? (
               <tr>
                 <td
                   colSpan={8}
@@ -354,7 +360,7 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
                 </td>
               </tr>
             ) : (
-              filteredItems.map((row) => {
+              items.map((row) => {
                 const changed = row.model_served !== row.model_requested;
                 const savedPct =
                   row.tokens_in_orig > 0

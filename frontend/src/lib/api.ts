@@ -97,6 +97,7 @@ export interface RequestFilters {
   model_served?: string;
   profile?: string;
   escalated?: boolean;
+  q?: string;
 }
 
 export interface ApiKeyItem {
@@ -264,6 +265,7 @@ export function getRequests(filters: RequestFilters = {}): Promise<RequestListRe
   if (filters.model_served) params.set("model_served", filters.model_served);
   if (filters.profile) params.set("profile", filters.profile);
   if (filters.escalated !== undefined) params.set("escalated", String(filters.escalated));
+  if (filters.q?.trim()) params.set("q", filters.q.trim());
   return fetchJson(`/api/requests?${params.toString()}`);
 }
 

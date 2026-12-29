@@ -538,3 +538,136 @@ async def test_workspace_creation_uses_rightmost_xff_hop(cp_app: Any) -> None:
     assert len(seen_keys) == 1
     assert "198.51.100.44" in seen_keys[0]
     assert "192.0.2.99" not in seen_keys[0]
+
+
+@pytest.mark.asyncio
+async def test_request_log_composite_index_and_sql_overview_p95(cp_app: Any) -> None:
+    index_map = {
+        idx.name: [col.name for col in idx.columns] for idx in RequestLog.__table__.indexes
+    }
+    assert index_map.get("ix_request_logs_tenant_created") == ["tenant_id", "created_at"]
+
+    # Seed 20 rows directly with known overheads (1.0 .. 20.0), mixed cache/routing/escalations.
+    async with cp_app.state.session_factory() as session:
+        for i in range(1, 21):
+            cache_status = "L1_EXACT" if i == 1 else ("L2_SEMANTIC" if i == 2 else "MISS")
+            escalated = i == 3
+            model_served = "gpt-4o-mini" if i % 2 == 0 and i > 2 else "gpt-4o"
+            session.add(
+                RequestLog(
+                    trace_id=f"trace-{i:03d}",
+                    tenant_id="sandbox",
+                    profile="balanced",
+                    cache_status=cache_status,
+                    model_requested="gpt-4o",
+                    model_served=model_served,
+                    escalated=escalated,
+                    tokens_in_orig=100,
+                    tokens_in_sent=0 if i <= 2 else 80,
+                    tokens_out=20,
+                    cost_baseline_usd=0.01,
+                    cost_actual_usd=0.0 if i <= 2 else 0.005,
+                    overhead_ms=float(i),
+                    ttft_ms=float(i * 2),
+                    total_ms=float(i * 3),
+                    redaction_count=1 if i == 4 else 0,
+                    diff_payload_json='{"huge":"payload"}',
+                )
+            )
+        await session.commit()
+
+    transport = ASGITransport(app=cp_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        ov = (await client.get("/api/metrics/overview?days=7")).json()
+        assert ov["total_requests"] == 20
+        assert ov["cache_hits_l1"] == 1
+        assert ov["cache_hits_l2"] == 1
+        assert ov["cache_hit_rate"] == pytest.approx(0.1, abs=1e-4)
+        assert ov["tokens_orig"] == 2000
+        assert ov["tokens_sent"] == 1440
+        assert ov["tokens_saved"] == 560
+        assert ov["cost_saved_usd"] == pytest.approx(0.11, abs=1e-6)
+        assert ov["avg_overhead_ms"] == pytest.approx(10.5, abs=1e-2)
+        # ceil(0.95 * 20) - 1 = 18 -> 19th item (1-based) = 19.0
+        assert ov["p95_overhead_ms"] == pytest.approx(19.0, abs=1e-2)
+        assert ov["avg_ttft_ms"] == pytest.approx(21.0, abs=1e-2)
+        assert ov["total_redactions"] == 1
+        assert ov["routing_breakdown"] == {
+            "cached": 2,
+            "escalated": 1,
+            "fast": 9,
+            "frontier": 8,
+        }
+
+
+@pytest.mark.asyncio
+async def test_requests_server_side_search(cp_app: Any) -> None:
+    async with cp_app.state.session_factory() as session:
+        session.add_all(
+            [
+                RequestLog(
+                    trace_id="alpha-trace-1",
+                    tenant_id="sandbox",
+                    profile="balanced",
+                    cache_status="L1_EXACT",
+                    model_requested="gpt-4o",
+                    model_served="gpt-4o",
+                    tokens_in_orig=10,
+                    tokens_in_sent=0,
+                ),
+                RequestLog(
+                    trace_id="beta-trace-2",
+                    tenant_id="sandbox",
+                    profile="eco",
+                    cache_status="MISS",
+                    model_requested="claude-sonnet-5-6",
+                    model_served="claude-haiku-5-5",
+                    tokens_in_orig=20,
+                    tokens_in_sent=15,
+                ),
+                RequestLog(
+                    trace_id="gamma_trace_3",
+                    tenant_id="sandbox",
+                    profile="quality",
+                    cache_status="L2_SEMANTIC",
+                    model_requested="gemini-2.5-pro",
+                    model_served="gemini-2.5-flash",
+                    tokens_in_orig=30,
+                    tokens_in_sent=0,
+                ),
+            ]
+        )
+        await session.commit()
+
+    transport = ASGITransport(app=cp_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Matches trace_id case-insensitively.
+        r_id = (await client.get("/api/requests?q=BETA")).json()
+        assert r_id["total"] == 1
+        assert r_id["items"][0]["trace_id"] == "beta-trace-2"
+
+        # Matches model_requested.
+        r_req = (await client.get("/api/requests?q=SONNET")).json()
+        assert r_req["total"] == 1
+        assert r_req["items"][0]["trace_id"] == "beta-trace-2"
+
+        # Matches model_served.
+        r_srv = (await client.get("/api/requests?q=2.5-flash")).json()
+        assert r_srv["total"] == 1
+        assert r_srv["items"][0]["trace_id"] == "gamma_trace_3"
+
+        # Matches cache_status.
+        r_cache = (await client.get("/api/requests?q=l1_exact")).json()
+        assert r_cache["total"] == 1
+        assert r_cache["items"][0]["trace_id"] == "alpha-trace-1"
+
+        # Escapes LIKE wildcards literally ('%' should match nothing, '_' matches literal '_').
+        r_pct = (await client.get("/api/requests?q=%25")).json()
+        assert r_pct["total"] == 0
+        r_under = (await client.get("/api/requests?q=gamma_trace")).json()
+        assert r_under["total"] == 1
+        assert r_under["items"][0]["trace_id"] == "gamma_trace_3"
+
+        # Bounds query length at 120 chars.
+        too_long = await client.get(f"/api/requests?q={'a' * 121}")
+        assert too_long.status_code == 422
