@@ -4,6 +4,7 @@ import json
 import math
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -19,6 +20,7 @@ from app.pipeline.pricing import PROVIDER_BASE_URLS, count_messages_tokens, coun
 DEFAULT_FAILURE_THRESHOLD = 5
 DEFAULT_COOLDOWN_SECONDS = 30.0
 SANDBOX_INTER_TOKEN_DELAY_S = 0.015
+MAX_CUSTOM_BREAKERS = 256
 
 logger = structlog.get_logger("bifrost.upstream")
 
@@ -142,6 +144,7 @@ class CircuitBreakerRegistry:
         # Cross-provider fallback is opt-in; never silently reroute single-key BYOK requests.
         self._fallbacks = fallbacks or {}
         self._breakers: dict[str, CircuitBreaker] = {}
+        self._custom_breakers: OrderedDict[str, CircuitBreaker] = OrderedDict()
 
     def get(self, provider: str) -> CircuitBreaker:
         breaker = self._breakers.get(provider)
@@ -153,6 +156,23 @@ class CircuitBreakerRegistry:
                 clock=self._clock,
             )
             self._breakers[provider] = breaker
+        return breaker
+
+    def get_custom(self, provider: str, upstream_host: str) -> CircuitBreaker:
+        key = f"{provider}:{upstream_host.lower()}"
+        breaker = self._custom_breakers.get(key)
+        if breaker is not None:
+            self._custom_breakers.move_to_end(key)
+            return breaker
+        breaker = CircuitBreaker(
+            key,
+            failure_threshold=self.failure_threshold,
+            cooldown_seconds=self.cooldown_seconds,
+            clock=self._clock,
+        )
+        self._custom_breakers[key] = breaker
+        while len(self._custom_breakers) > MAX_CUSTOM_BREAKERS:
+            self._custom_breakers.popitem(last=False)
         return breaker
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
@@ -172,8 +192,15 @@ class CircuitBreakerRegistry:
         provider: str,
         model: str,
         *,
+        upstream_host: str | None = None,
         extra_fallbacks: Sequence[tuple[str, str]] = (),
     ) -> tuple[str, str, CircuitBreaker]:
+        if upstream_host:
+            custom = self.get_custom(provider, upstream_host)
+            if await custom.before_request():
+                return provider, model, custom
+            raise CircuitOpenError(custom.provider, custom.seconds_until_retry())
+
         primary = self.get(provider)
         if await primary.before_request():
             return provider, model, primary
@@ -455,6 +482,9 @@ async def execute_live_json(
     )
     try:
         response = await client.send(request)
+    except asyncio.CancelledError:
+        breaker.release_probe_nowait()
+        raise
     except httpx.TimeoutException as exc:
         await breaker.record_failure()
         raise UpstreamError(504, "Upstream provider timed out") from exc
@@ -545,6 +575,9 @@ async def open_live_stream(
     )
     try:
         response = await client.send(request, stream=True)
+    except asyncio.CancelledError:
+        breaker.release_probe_nowait()
+        raise
     except httpx.TimeoutException as exc:
         await breaker.record_failure()
         raise UpstreamError(504, "Upstream provider timed out") from exc

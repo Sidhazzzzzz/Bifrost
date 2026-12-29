@@ -88,9 +88,13 @@ export function App() {
   }, [pollStatus, workspace.tenantId]);
 
   useEffect(() => {
-    const onHashChange = () => setRoute(parseHash());
-    window.addEventListener("hashchange", onHashChange);
-    return () => window.removeEventListener("hashchange", onHashChange);
+    const onRouteChange = () => setRoute(parseHash());
+    window.addEventListener("hashchange", onRouteChange);
+    window.addEventListener("popstate", onRouteChange);
+    return () => {
+      window.removeEventListener("hashchange", onRouteChange);
+      window.removeEventListener("popstate", onRouteChange);
+    };
   }, []);
 
   useEffect(() => {
@@ -131,13 +135,17 @@ export function App() {
 
   const handleSelect = useCallback((tab: NavTab) => {
     setRoute({ tab, raw: tab });
-    window.history.replaceState(null, "", `#${tab}`);
+    if (window.location.hash !== `#${tab}`) {
+      window.history.pushState(null, "", `#${tab}`);
+    }
   }, []);
 
   const handleEnsurePlayground = useCallback(() => {
     setRoute((prev) => {
       if (prev.tab === "playground") return prev;
-      window.history.replaceState(null, "", "#playground");
+      if (window.location.hash !== "#playground") {
+        window.history.pushState(null, "", "#playground");
+      }
       return { tab: "playground", raw: "playground" };
     });
   }, []);
@@ -224,55 +232,62 @@ export function App() {
         </header>
 
         <main className="min-w-0 flex-1">
-          <AnimatePresence mode="wait" initial={false}>
-            <motion.div
-              key={viewKey}
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -4 }}
-              transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
-              className="min-w-0"
-            >
-              <Suspense fallback={<PageFallback />}>
-                {route.tab === "overview" && (
-                  <OverviewPage
-                    key={`overview-${workspace.tenantId}`}
-                    status={status}
-                    onOpenPlayground={() => handleSelect("playground")}
-                    onOpenGuide={openTabGuide}
-                  />
-                )}
-                {route.tab === "playground" && (
-                  <PlaygroundPage
-                    key={`playground-${workspace.tenantId}`}
-                    model={model}
-                    onModelChange={setModel}
-                    profile={profile}
-                    onProfileChange={setProfile}
-                    onOpenConnect={() => setConnectOpen(true)}
-                    onOpenGuide={openTabGuide}
-                    resetSignal={resetSignal}
-                    sandboxMode={status?.sandbox_mode ?? true}
-                  />
-                )}
-                {route.tab === "traces" && (
-                  <TracesPage
-                    key={`traces-${workspace.tenantId}`}
-                    onOpenGuide={openTabGuide}
-                  />
-                )}
-                {route.tab === "keys" && (
-                  <KeysPage
-                    key={`keys-${workspace.tenantId}`}
-                    onOpenGuide={openTabGuide}
-                  />
-                )}
-                {route.tab === null && (
-                  <NotFoundPage route={route.raw} onGoHome={() => handleSelect("overview")} />
-                )}
-              </Suspense>
-            </motion.div>
-          </AnimatePresence>
+          {/* Keep Playground mounted across tab switches so thread, SSE stream, and BYOK key survive */}
+          <div className={route.tab === "playground" ? "block min-w-0" : "hidden"}>
+            <Suspense fallback={<PageFallback />}>
+              <PlaygroundPage
+                key={`playground-${workspace.tenantId}`}
+                isActive={route.tab === "playground"}
+                model={model}
+                onModelChange={setModel}
+                profile={profile}
+                onProfileChange={setProfile}
+                onOpenConnect={() => setConnectOpen(true)}
+                onOpenGuide={openTabGuide}
+                resetSignal={resetSignal}
+                sandboxMode={status?.sandbox_mode ?? true}
+              />
+            </Suspense>
+          </div>
+
+          {route.tab !== "playground" && (
+            <AnimatePresence mode="wait" initial={false}>
+              <motion.div
+                key={viewKey}
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
+                className="min-w-0"
+              >
+                <Suspense fallback={<PageFallback />}>
+                  {route.tab === "overview" && (
+                    <OverviewPage
+                      key={`overview-${workspace.tenantId}`}
+                      status={status}
+                      onOpenPlayground={() => handleSelect("playground")}
+                      onOpenGuide={openTabGuide}
+                    />
+                  )}
+                  {route.tab === "traces" && (
+                    <TracesPage
+                      key={`traces-${workspace.tenantId}`}
+                      onOpenGuide={openTabGuide}
+                    />
+                  )}
+                  {route.tab === "keys" && (
+                    <KeysPage
+                      key={`keys-${workspace.tenantId}`}
+                      onOpenGuide={openTabGuide}
+                    />
+                  )}
+                  {route.tab === null && (
+                    <NotFoundPage route={route.raw} onGoHome={() => handleSelect("overview")} />
+                  )}
+                </Suspense>
+              </motion.div>
+            </AnimatePresence>
+          )}
         </main>
       </div>
 

@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
   Copy,
+  KeyRound,
   Loader2,
   Lock,
   Plus,
@@ -11,8 +12,12 @@ import {
   X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { createWorkspace, type CreateWorkspaceResponse } from "../lib/api";
-import { useWorkspace } from "../lib/workspace";
+import {
+  createWorkspace,
+  verifyWorkspaceKey,
+  type CreateWorkspaceResponse,
+} from "../lib/api";
+import { isValidWorkspaceKey, useWorkspace } from "../lib/workspace";
 import { useToast } from "./Toast";
 import { Switch } from "./ui/Switch";
 
@@ -25,28 +30,46 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
   const { workspace, isPrivate, setWorkspace, resetToSandbox } = useWorkspace();
   const { toast } = useToast();
 
-  const [step, setStep] = useState<"form" | "reveal">("form");
+  const [step, setStep] = useState<"form" | "reveal" | "confirm-reset">("form");
+  const [mode, setMode] = useState<"create" | "existing">("create");
   const [name, setName] = useState<string>("");
+  const [existingKey, setExistingKey] = useState<string>("");
+  const [existingLabel, setExistingLabel] = useState<string>("");
   const [persistLocal, setPersistLocal] = useState<boolean>(false);
   const [creating, setCreating] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [created, setCreated] = useState<CreateWorkspaceResponse | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
+  const verifySeqRef = useRef<number>(0);
 
   useEffect(() => {
-    if (!open) return;
+    verifySeqRef.current += 1;
+    if (!open) {
+      setCreating(false);
+      return;
+    }
     setStep("form");
+    setMode("create");
     setName("");
+    setExistingKey("");
+    setExistingLabel("");
     setPersistLocal(false);
+    setCreating(false);
     setError(null);
     setCreated(null);
     setCopied(false);
   }, [open]);
 
   useEffect(() => {
-    if (!open || step !== "form") return;
+    if (!open || step === "reveal") return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        if (step === "confirm-reset") {
+          setStep("form");
+        } else {
+          onClose();
+        }
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -54,6 +77,38 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (mode === "existing") {
+      const key = existingKey.trim();
+      const label = existingLabel.trim() || "Private Workspace";
+      if (!isValidWorkspaceKey(key)) {
+        setError("Invalid key format. Expected bf_live_<8 hex>_<32 hex>.");
+        return;
+      }
+      const seq = ++verifySeqRef.current;
+      setCreating(true);
+      setError(null);
+      try {
+        const res = await verifyWorkspaceKey(key);
+        if (verifySeqRef.current !== seq) return;
+        setWorkspace(
+          { tenantId: res.tenant_id, name: label, apiKey: key },
+          persistLocal
+        );
+        toast(`Connected to workspace "${label}"`, "success");
+        onClose();
+      } catch (err) {
+        if (verifySeqRef.current !== seq) return;
+        const msg = err instanceof Error ? err.message : "Failed to verify workspace key";
+        setError(msg);
+        toast(msg, "error");
+      } finally {
+        if (verifySeqRef.current === seq) {
+          setCreating(false);
+        }
+      }
+      return;
+    }
+
     const cleaned = name.trim();
     if (!cleaned) {
       setError("Enter a workspace name.");
@@ -92,6 +147,8 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
   };
 
   const handleResetSandbox = () => {
+    verifySeqRef.current += 1;
+    setCreating(false);
     resetToSandbox();
     toast("Switched back to Sandbox · Public Demo", "success");
     onClose();
@@ -108,6 +165,7 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
             transition={{ duration: 0.16 }}
             onClick={() => {
               if (step === "form") onClose();
+              else if (step === "confirm-reset") setStep("form");
             }}
             className="absolute inset-0 bg-black/55 backdrop-blur-[1px]"
           />
@@ -139,10 +197,12 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
                         className="flex items-center gap-2 text-sm font-semibold text-ink"
                       >
                         <Lock className="h-3.5 w-3.5 text-positive" />
-                        Create Private Workspace
+                        {mode === "create" ? "Create Private Workspace" : "Connect Existing Workspace"}
                       </h2>
                       <p className="mt-0.5 text-xs text-ink-muted">
-                        Provision an isolated tenant with its own traces, metrics, and virtual keys.
+                        {mode === "create"
+                          ? "Provision an isolated tenant with its own traces, metrics, and virtual keys."
+                          : "Use an existing bf_live_* key to access its isolated tenant."}
                       </p>
                     </div>
                     <button
@@ -162,8 +222,12 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
                       {isPrivate && (
                         <button
                           type="button"
-                          onClick={handleResetSandbox}
-                          className="ml-auto inline-flex shrink-0 items-center gap-1 rounded border border-hairline px-2 py-0.5 text-[10px] text-ink-muted transition-colors hover:border-hairline-strong hover:text-ink"
+                          onClick={() => {
+                            verifySeqRef.current += 1;
+                            setCreating(false);
+                            setStep("confirm-reset");
+                          }}
+                          className="ml-auto inline-flex shrink-0 items-center gap-1 rounded border border-hairline px-2 py-0.5 text-[10px] text-ink-muted transition-colors hover:border-amber-500/40 hover:text-amber-700 dark:hover:text-amber-400"
                         >
                           <RotateCcw className="h-2.5 w-2.5" />
                           Sandbox
@@ -171,21 +235,103 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
                       )}
                     </div>
 
-                    <label className="block space-y-1.5">
-                      <span className="font-mono text-[11px] font-medium text-ink">
-                        Workspace Name
-                      </span>
-                      <input
-                        type="text"
-                        maxLength={80}
-                        value={name}
-                        onChange={(e) => setName(e.target.value)}
-                        placeholder="e.g. Acme Staging"
-                        className="input-field w-full text-xs"
-                        required
-                        autoFocus
-                      />
-                    </label>
+                    <div
+                      className="grid grid-cols-2 rounded-lg border border-hairline bg-canvas p-0.5"
+                      role="tablist"
+                      aria-label="Workspace mode"
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={mode === "create"}
+                        onClick={() => {
+                          setMode("create");
+                          setError(null);
+                        }}
+                        className={`relative rounded-md px-3 py-1.5 font-mono text-[11px] font-medium transition-colors ${
+                          mode === "create" ? "text-action-ink" : "text-ink-muted hover:text-ink"
+                        }`}
+                      >
+                        {mode === "create" && (
+                          <motion.span
+                            layoutId="ws-mode-pill"
+                            transition={{ type: "spring", stiffness: 520, damping: 38, mass: 0.7 }}
+                            className="absolute inset-0 rounded-md bg-action"
+                          />
+                        )}
+                        <span className="relative z-10">Create New</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={mode === "existing"}
+                        onClick={() => {
+                          setMode("existing");
+                          setError(null);
+                        }}
+                        className={`relative rounded-md px-3 py-1.5 font-mono text-[11px] font-medium transition-colors ${
+                          mode === "existing" ? "text-action-ink" : "text-ink-muted hover:text-ink"
+                        }`}
+                      >
+                        {mode === "existing" && (
+                          <motion.span
+                            layoutId="ws-mode-pill"
+                            transition={{ type: "spring", stiffness: 520, damping: 38, mass: 0.7 }}
+                            className="absolute inset-0 rounded-md bg-action"
+                          />
+                        )}
+                        <span className="relative z-10">Enter Existing Key</span>
+                      </button>
+                    </div>
+
+                    {mode === "create" ? (
+                      <label className="block space-y-1.5">
+                        <span className="font-mono text-[11px] font-medium text-ink">
+                          Workspace Name
+                        </span>
+                        <input
+                          type="text"
+                          maxLength={80}
+                          value={name}
+                          onChange={(e) => setName(e.target.value)}
+                          placeholder="e.g. Acme Staging"
+                          className="input-field w-full text-xs"
+                          required
+                          autoFocus
+                        />
+                      </label>
+                    ) : (
+                      <div className="space-y-3">
+                        <label className="block space-y-1.5">
+                          <span className="font-mono text-[11px] font-medium text-ink">
+                            Workspace Key
+                          </span>
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            value={existingKey}
+                            onChange={(e) => setExistingKey(e.target.value)}
+                            placeholder="bf_live_..."
+                            className="input-field w-full font-mono text-xs"
+                            required
+                            autoFocus
+                          />
+                        </label>
+                        <label className="block space-y-1.5">
+                          <span className="font-mono text-[11px] font-medium text-ink">
+                            Label (optional)
+                          </span>
+                          <input
+                            type="text"
+                            maxLength={80}
+                            value={existingLabel}
+                            onChange={(e) => setExistingLabel(e.target.value)}
+                            placeholder="e.g. Acme Staging"
+                            className="input-field w-full text-xs"
+                          />
+                        </label>
+                      </div>
+                    )}
 
                     <div className="space-y-2 rounded-lg border border-hairline bg-canvas p-3">
                       <Switch
@@ -232,13 +378,70 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
                     >
                       {creating ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
+                      ) : mode === "create" ? (
                         <Plus className="h-3.5 w-3.5" />
+                      ) : (
+                        <KeyRound className="h-3.5 w-3.5" />
                       )}
-                      {creating ? "Creating…" : "Create Workspace"}
+                      {creating
+                        ? mode === "create"
+                          ? "Creating…"
+                          : "Verifying…"
+                        : mode === "create"
+                          ? "Create Workspace"
+                          : "Connect Workspace"}
                     </motion.button>
                   </div>
                 </motion.form>
+              ) : step === "confirm-reset" ? (
+                <motion.div
+                  key="ws-confirm-reset"
+                  initial={{ opacity: 0, x: 8 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: 8 }}
+                  transition={{ duration: 0.14 }}
+                >
+                  <div className="border-b border-hairline px-5 py-4">
+                    <h2
+                      id="workspace-modal-title"
+                      className="flex items-center gap-2 text-sm font-semibold text-ink"
+                    >
+                      <AlertTriangle className="h-4 w-4 text-amber-500" />
+                      Switch back to Sandbox?
+                    </h2>
+                    <p className="mt-0.5 text-xs text-ink-muted">
+                      Active workspace: <span className="font-mono text-ink">{workspace.name}</span>
+                    </p>
+                  </div>
+
+                  <div className="space-y-3 px-5 py-5">
+                    <div className="flex items-start gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-[11px] leading-relaxed text-amber-700 dark:text-amber-300">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        Switching back to Sandbox clears your stored <code className="font-mono">bf_live_*</code> key from this browser. Make sure you have saved it elsewhere if you want to return to this workspace later.
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-end gap-2 border-t border-hairline bg-canvas/50 px-5 py-3">
+                    <button
+                      type="button"
+                      onClick={() => setStep("form")}
+                      className="btn-secondary"
+                    >
+                      Cancel
+                    </button>
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.97 }}
+                      onClick={handleResetSandbox}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-rose-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-rose-700"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      Clear key &amp; switch
+                    </motion.button>
+                  </div>
+                </motion.div>
               ) : (
                 <motion.div
                   key="ws-reveal"

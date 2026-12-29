@@ -60,6 +60,8 @@ def should_bypass_cache(
     n: int | None = None,
     tools: Any = None,
     tool_choice: Any = None,
+    functions: Any = None,
+    function_call: Any = None,
     bypass_header: str | None = None,
 ) -> bool:
     if bypass_header and bypass_header.strip().lower() in {"true", "1", "yes"}:
@@ -68,9 +70,9 @@ def should_bypass_cache(
         return True
     if n is not None and n > 1:
         return True
-    if tools:
+    if tools or functions:
         return True
-    if tool_choice is not None:
+    if tool_choice is not None or function_call is not None:
         return True
     return False
 
@@ -93,13 +95,30 @@ def _message_text(message: dict[str, Any]) -> str:
     return ""
 
 
+def _has_non_text_content(messages: Sequence[dict[str, Any]]) -> bool:
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "text":
+                    return True
+    return False
+
+
 def _compute_scope_id(
     tenant_id: str,
     model_requested: str,
     profile: str,
     messages: Sequence[dict[str, Any]],
     *,
+    mode: str = "sandbox",
+    upstream_host: str = "",
+    temperature: Any = None,
+    top_p: Any = None,
+    presence_penalty: Any = None,
+    frequency_penalty: Any = None,
     max_tokens: Any = None,
+    max_completion_tokens: Any = None,
     response_format: Any = None,
     stop: Any = None,
     seed: Any = None,
@@ -109,17 +128,43 @@ def _compute_scope_id(
     ]
     system_hash = hashlib.sha256(_canonical_json(system_parts).encode("utf-8")).hexdigest()
     params = {
+        "temperature": temperature,
+        "top_p": top_p,
+        "presence_penalty": presence_penalty,
+        "frequency_penalty": frequency_penalty,
         "max_tokens": max_tokens,
+        "max_completion_tokens": max_completion_tokens,
         "response_format": response_format,
         "stop": stop,
         "seed": seed,
     }
-    scope_tuple = [tenant_id, model_requested, profile.lower(), system_hash, params]
+    scope_tuple = [
+        tenant_id,
+        mode.lower(),
+        upstream_host.lower(),
+        model_requested,
+        profile.lower(),
+        system_hash,
+        params,
+    ]
     return hashlib.sha256(_canonical_json(scope_tuple).encode("utf-8")).hexdigest()
 
 
+def _non_system_query_length(messages: Sequence[dict[str, Any]]) -> int:
+    parts = [
+        f"{m.get('role', 'user')}: {_message_text(m)}"
+        for m in messages
+        if m.get("role") != "system"
+    ]
+    return len("\n".join(parts).strip())
+
+
 def _l2_eligible(messages: Sequence[dict[str, Any]], query_text: str) -> bool:
-    if not query_text or len(query_text) > MAX_L2_QUERY_CHARS:
+    if not query_text:
+        return False
+    if _non_system_query_length(messages) > MAX_L2_QUERY_CHARS:
+        return False
+    if _has_non_text_content(messages):
         return False
     turn_count = sum(1 for m in messages if m.get("role") != "system")
     return turn_count <= MAX_L2_CONVERSATION_MESSAGES
@@ -129,13 +174,33 @@ def _compute_messages_hash(messages: Sequence[dict[str, Any]]) -> str:
     return hashlib.sha256(_canonical_json(list(messages)).encode("utf-8")).hexdigest()
 
 
-def _embedding_query_text(messages: Sequence[dict[str, Any]]) -> str:
+def _embedding_query_text(
+    messages: Sequence[dict[str, Any]],
+    *,
+    max_chars: int = MAX_L2_QUERY_CHARS,
+) -> str:
+    """Build embedding query text keeping the most recent turns within `max_chars`."""
     parts = [
         f"{m.get('role', 'user')}: {_message_text(m)}"
         for m in messages
         if m.get("role") != "system"
     ]
-    return "\n".join(parts).strip()
+    joined = "\n".join(parts).strip()
+    if len(joined) <= max_chars:
+        return joined
+
+    kept: list[str] = []
+    total = 0
+    for part in reversed(parts):
+        sep = 1 if kept else 0
+        if kept and total + sep + len(part) > max_chars:
+            break
+        kept.append(part)
+        total += sep + len(part)
+    tail = "\n".join(reversed(kept)).strip()
+    if len(tail) > max_chars:
+        return tail[-max_chars:]
+    return tail
 
 
 def _encode_vector(vec: np.ndarray) -> str:
@@ -342,7 +407,14 @@ class SemanticCache:
         model_requested: str,
         profile: str,
         messages: Sequence[dict[str, Any]],
+        mode: str = "sandbox",
+        upstream_host: str = "",
+        temperature: Any = None,
+        top_p: Any = None,
+        presence_penalty: Any = None,
+        frequency_penalty: Any = None,
         max_tokens: Any = None,
+        max_completion_tokens: Any = None,
         response_format: Any = None,
         stop: Any = None,
         seed: Any = None,
@@ -352,7 +424,14 @@ class SemanticCache:
             model_requested,
             profile,
             messages,
+            mode=mode,
+            upstream_host=upstream_host,
+            temperature=temperature,
+            top_p=top_p,
+            presence_penalty=presence_penalty,
+            frequency_penalty=frequency_penalty,
             max_tokens=max_tokens,
+            max_completion_tokens=max_completion_tokens,
             response_format=response_format,
             stop=stop,
             seed=seed,
@@ -408,8 +487,12 @@ class SemanticCache:
         threshold = self._threshold_for(profile)
         if best_sim >= threshold:
             matched = candidates[best_idx]
-            ring.move_to_end(matched.entry_id)
-            self._global_lru.move_to_end((tenant_id, matched.entry_id))
+            active_ring = self._l2.get(tenant_id)
+            if active_ring is not None and matched.entry_id in active_ring:
+                active_ring.move_to_end(matched.entry_id)
+            global_key = (tenant_id, matched.entry_id)
+            if global_key in self._global_lru:
+                self._global_lru.move_to_end(global_key)
             payload = matched.payload
             return CacheLookupResult(
                 status="L2_SEMANTIC",
@@ -433,7 +516,14 @@ class SemanticCache:
         model_served: str,
         tokens_out: int,
         finish_reasons: list[str] | None = None,
+        mode: str = "sandbox",
+        upstream_host: str = "",
+        temperature: Any = None,
+        top_p: Any = None,
+        presence_penalty: Any = None,
+        frequency_penalty: Any = None,
         max_tokens: Any = None,
+        max_completion_tokens: Any = None,
         response_format: Any = None,
         stop: Any = None,
         seed: Any = None,
@@ -447,7 +537,14 @@ class SemanticCache:
             model_requested,
             profile,
             messages,
+            mode=mode,
+            upstream_host=upstream_host,
+            temperature=temperature,
+            top_p=top_p,
+            presence_penalty=presence_penalty,
+            frequency_penalty=frequency_penalty,
             max_tokens=max_tokens,
+            max_completion_tokens=max_completion_tokens,
             response_format=response_format,
             stop=stop,
             seed=seed,

@@ -1,5 +1,6 @@
 import json
 from typing import Annotated
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -21,6 +22,42 @@ class Settings(BaseSettings):
     CORS_ORIGINS: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["http://localhost:3000", "http://localhost:5173"]
     )
+
+    @field_validator("DATABASE_URL", mode="before")
+    @classmethod
+    def _normalize_database_url(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        raw = value.strip()
+        if not raw:
+            return raw
+
+        parts = urlsplit(raw)
+        scheme = parts.scheme.lower()
+        if scheme not in {"postgres", "postgresql", "postgresql+asyncpg"}:
+            return raw
+        if scheme in {"postgres", "postgresql"}:
+            scheme = "postgresql+asyncpg"
+
+        if parts.query:
+            params = parse_qsl(parts.query, keep_blank_values=True)
+            has_ssl = any(k.lower() == "ssl" for k, _ in params)
+            cleaned: list[tuple[str, str]] = []
+            for key, val in params:
+                low = key.lower()
+                if low == "channel_binding":
+                    continue
+                if low == "sslmode" and val.lower() in {"require", "verify-full", "verify-ca"}:
+                    if not has_ssl:
+                        cleaned.append(("ssl", val.lower()))
+                        has_ssl = True
+                    continue
+                cleaned.append((key, val))
+            query = urlencode(cleaned)
+        else:
+            query = parts.query
+
+        return urlunsplit((scheme, parts.netloc, parts.path, query, parts.fragment))
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod

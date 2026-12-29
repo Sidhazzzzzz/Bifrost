@@ -131,10 +131,20 @@ def test_structural_features_and_vector_bounds() -> None:
 
 def test_model_tier_mapping() -> None:
     assert resolve_tier_model("gpt-4o", "fast") == "gpt-4o-mini"
-    assert resolve_tier_model("claude-3-5-sonnet", "fast") == "claude-3-5-haiku"
+    assert resolve_tier_model("gpt-4o-2024-11-20", "fast") == "gpt-4o-mini"
+    assert resolve_tier_model("claude-sonnet-5-6", "fast") == "claude-haiku-5-5"
     assert resolve_tier_model("gemini-2.5-pro", "fast") == "gemini-2.5-flash"
     assert resolve_tier_model("sandbox-frontier", "fast") == "sandbox-fast"
     assert resolve_tier_model("custom-local-model", "fast") == "custom-local-model"
+
+    dated_fast = decide_route(
+        model_requested="gpt-4o-mini-2024-07-18",
+        profile="quality",
+        complexity_score=0.95,
+    )
+    assert dated_fast.tier == "fast"
+    assert dated_fast.model_served == "gpt-4o-mini-2024-07-18"
+    assert dated_fast.reason == "fast_model_requested"
 
 
 def test_profile_thresholds_and_escalation_band() -> None:
@@ -296,6 +306,20 @@ async def test_proxy_wires_router_headers_and_telemetry(router_app: Any) -> None
         assert r3.status_code == 200
         assert r3.headers["X-Bifrost-Model-Served"] == "gpt-4o"
         assert r3.headers["X-Bifrost-Escalated"] == "true"
+
+        # Legacy functions field also bypasses cache and escalates to frontier.
+        r4 = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-4o",
+                "messages": SIMPLE_PROMPT,
+                "functions": [{"name": "lookup", "parameters": {"type": "object"}}],
+            },
+        )
+        assert r4.status_code == 200
+        assert r4.headers["X-Bifrost-Cache"] == "BYPASS"
+        assert r4.headers["X-Bifrost-Model-Served"] == "gpt-4o"
+        assert r4.headers["X-Bifrost-Escalated"] == "true"
 
     # Confirm telemetry persisted route_ms, model_served, escalated, and cost savings.
     async with router_app.state.session_factory() as session:

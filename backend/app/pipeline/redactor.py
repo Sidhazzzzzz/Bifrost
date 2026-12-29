@@ -8,21 +8,33 @@ REDACTED_JWT = "[REDACTED_JWT]"
 REDACTED_EMAIL = "[REDACTED_EMAIL]"
 REDACTED_PHONE = "[REDACTED_PHONE]"
 REDACTED_CARD = "[REDACTED_CARD]"
+REDACTED_PASSWORD = "[REDACTED_PASSWORD]"
+REDACTED_PRIVATE_KEY = "[REDACTED_PRIVATE_KEY]"
 
-_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{10,}\b")
+MAX_ENTROPY_TOKEN_LEN = 256
+
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+_JWT_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"
+)
 _API_KEY_RE = re.compile(
     r"\b(?:"
-    r"sk-ant-[A-Za-z0-9_-]{20,}"
+    r"sk-ant-[A-Za-z0-9_-]{20,256}"
     r"|sk-or-v1-[0-9a-f]{64}"
-    r"|sk-[A-Za-z0-9_-]{20,}"
+    r"|sk-[A-Za-z0-9_-]{20,256}"
     r"|AIza[0-9A-Za-z_-]{35}"
-    r"|gsk_[A-Za-z0-9]{40,}"
+    r"|gsk_[A-Za-z0-9]{40,256}"
+    r"|ghp_[A-Za-z0-9]{36}"
     r"|bf_live_[0-9a-fA-F]{8}_[0-9a-fA-F]{32}"
-    r"|bf_live_[A-Za-z0-9_]{16,}"
+    r"|bf_live_[A-Za-z0-9_]{16,256}"
     r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
     r")\b"
 )
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@"
+    r"[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}(?![A-Za-z0-9-]|\.[A-Za-z0-9])"
+)
 _CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
 _PHONE_RE = re.compile(
     r"(?<!\w)(?:"
@@ -34,15 +46,14 @@ _PHONE_RE = re.compile(
 _SECRET_ASSIGN_RE = re.compile(
     r"(?i)\b(?:api[_-]?key|secret[_-]?key|aws_secret_access_key|access[_-]?token|"
     r"auth[_-]?token|client[_-]?secret)"
-    r"[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9/+=_-]{20,})[\"']?"
+    r"[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9/+=_-]{20,256})[\"']?"
 )
-_HIGH_ENTROPY_RE = re.compile(
-    r"\b(?=[A-Za-z0-9/+=_-]{32,}\b)"
-    r"(?=[A-Za-z0-9/+=_-]*[a-z])"
-    r"(?=[A-Za-z0-9/+=_-]*[A-Z])"
-    r"(?=[A-Za-z0-9/+=_-]*\d)"
-    r"[A-Za-z0-9/+=_-]{32,}\b"
+_PASSWORD_ASSIGN_RE = re.compile(
+    r"(?i)\b(?:password|passwd)"
+    r"[\"']?\s*[:=]\s*[\"']?([^\s\"',;]{1,256})[\"']?"
 )
+# Linear-time token scanner (excludes '/' so POSIX/URL paths are never matched or mangled).
+_HIGH_ENTROPY_TOKEN_RE = re.compile(r"[A-Za-z0-9+=_-]+")
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -78,7 +89,7 @@ def _luhn_valid(digits: str) -> bool:
 
 
 def redact_text(text: str) -> RedactionResult:
-    """Scrub API keys, JWTs, emails, phone numbers, and Luhn-valid cards from text."""
+    """Scrub API keys, PEM keys, passwords, JWTs, emails, phones, and cards in linear time."""
     if not text:
         return RedactionResult(redacted_text=text, count=0, tags=[])
 
@@ -90,6 +101,28 @@ def redact_text(text: str) -> RedactionResult:
         count += 1
         if tag not in tags:
             tags.append(tag)
+
+    def _sub_pem(source: str) -> str:
+        if "-----BEGIN " not in source:
+            return source
+        parts: list[str] = []
+        pos = 0
+        for begin in _PEM_BEGIN_RE.finditer(source):
+            start, begin_end = begin.span()
+            if start < pos:
+                continue
+            parts.append(source[pos:start])
+            window_end = min(len(source), begin_end + 8192)
+            next_begin = _PEM_BEGIN_RE.search(source, begin_end, window_end)
+            search_end = next_begin.start() if next_begin is not None else window_end
+            end_match = _PEM_END_RE.search(source, begin_end, search_end)
+            pos = end_match.end() if end_match is not None else begin_end
+            _record("PRIVATE_KEY")
+            parts.append(REDACTED_PRIVATE_KEY)
+        if pos == 0:
+            return source
+        parts.append(source[pos:])
+        return "".join(parts)
 
     def _sub_fixed(pattern: re.Pattern[str], placeholder: str, tag: str, value: str) -> str:
         def _repl(_match: re.Match[str]) -> str:
@@ -116,22 +149,52 @@ def redact_text(text: str) -> RedactionResult:
             return f"{full[: start - base]}{REDACTED_API_KEY}{full[end - base :]}"
         return match.group(0)
 
-    def _sub_high_entropy(match: re.Match[str]) -> str:
-        token = match.group(0)
-        if _UUID_RE.match(token) or "REDACTED_" in token:
-            return token
-        if _shannon_entropy(token) >= 4.2:
-            _record("API_KEY")
-            return REDACTED_API_KEY
-        return token
+    def _sub_password_assign(match: re.Match[str]) -> str:
+        secret = match.group(1)
+        if "REDACTED_" in secret:
+            return match.group(0)
+        _record("PASSWORD")
+        start, end = match.span(1)
+        base = match.start(0)
+        full = match.group(0)
+        return f"{full[: start - base]}{REDACTED_PASSWORD}{full[end - base :]}"
 
-    # Run higher-specificity patterns first so cards/phones never mangle JWTs or API keys.
-    result = _sub_fixed(_JWT_RE, REDACTED_JWT, "JWT", text)
+    def _sub_high_entropy(source: str) -> str:
+        def _repl(match: re.Match[str]) -> str:
+            token = match.group(0)
+            tok_len = len(token)
+            if tok_len < 32 or tok_len > MAX_ENTROPY_TOKEN_LEN:
+                return token
+            start, end = match.span(0)
+            # Never redact segments sitting directly inside a POSIX or URL path.
+            if (start > 0 and source[start - 1] == "/") or (
+                end < len(source) and source[end] == "/"
+            ):
+                return token
+            if _UUID_RE.match(token) or "REDACTED_" in token:
+                return token
+            has_lower = any("a" <= ch <= "z" for ch in token)
+            has_upper = any("A" <= ch <= "Z" for ch in token)
+            has_digit = any("0" <= ch <= "9" for ch in token)
+            if not (has_lower and has_upper and has_digit):
+                return token
+            if _shannon_entropy(token) >= 4.2:
+                _record("API_KEY")
+                return REDACTED_API_KEY
+            return token
+
+        return _HIGH_ENTROPY_TOKEN_RE.sub(_repl, source)
+
+    # Run higher-specificity patterns first so cards/phones never mangle keys or JWTs.
+    result = _sub_pem(text)
+    result = _sub_fixed(_JWT_RE, REDACTED_JWT, "JWT", result)
     result = _sub_fixed(_API_KEY_RE, REDACTED_API_KEY, "API_KEY", result)
-    result = _sub_fixed(_EMAIL_RE, REDACTED_EMAIL, "EMAIL", result)
+    if "@" in result:
+        result = _sub_fixed(_EMAIL_RE, REDACTED_EMAIL, "EMAIL", result)
     result = _CARD_CANDIDATE_RE.sub(_sub_card, result)
     result = _sub_fixed(_PHONE_RE, REDACTED_PHONE, "PHONE", result)
     result = _SECRET_ASSIGN_RE.sub(_sub_secret_assign, result)
-    result = _HIGH_ENTROPY_RE.sub(_sub_high_entropy, result)
+    result = _PASSWORD_ASSIGN_RE.sub(_sub_password_assign, result)
+    result = _sub_high_entropy(result)
 
     return RedactionResult(redacted_text=result, count=count, tags=tags)

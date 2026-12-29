@@ -11,6 +11,11 @@ import { setAuthTokenProvider } from "./api";
 
 export const SANDBOX_WORKSPACE_NAME = "Sandbox · Public Demo";
 const STORAGE_KEY = "bifrost_workspace";
+export const WORKSPACE_KEY_REGEX = /^bf_live_[0-9a-f]{8}_[0-9a-f]{32}$/;
+
+export function isValidWorkspaceKey(raw: string): boolean {
+  return WORKSPACE_KEY_REGEX.test(raw.trim());
+}
 
 export interface ActiveWorkspace {
   tenantId: string;

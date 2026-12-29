@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  ApiError,
   runChatCompletion,
   type BifrostHeaders,
   type BifrostProfile,
@@ -38,11 +39,11 @@ const MODEL_OPTIONS: SelectOption<string>[] = [
     hint: "Frontier · $2.50 / $10.00 per 1M · fast → gpt-4o-mini",
   },
   {
-    value: "claude-3-5-sonnet",
-    label: "claude-3-5-sonnet",
+    value: "claude-sonnet-5-6",
+    label: "claude-sonnet-5-6",
     badge: "Anthropic",
     badgeTone: "neutral",
-    hint: "Frontier · $3.00 / $15.00 per 1M · fast → haiku",
+    hint: "Frontier · $2.00 / $10.00 per 1M · fast → claude-haiku-5-5",
   },
   {
     value: "gemini-2.5-pro",
@@ -137,6 +138,7 @@ interface ThreadMessage {
   headers: BifrostHeaders | null;
   elapsedMs: number | null;
   error: string | null;
+  errorStatus?: number | null;
   stopped: boolean;
   streaming: boolean;
 }
@@ -172,6 +174,7 @@ function formatInlineFooter(msg: ThreadMessage): string[] {
 }
 
 export interface PlaygroundPageProps {
+  isActive?: boolean;
   model: string;
   onModelChange: (model: string) => void;
   profile: BifrostProfile;
@@ -183,6 +186,7 @@ export interface PlaygroundPageProps {
 }
 
 export function PlaygroundPage({
+  isActive = true,
   model,
   onModelChange,
   profile,
@@ -276,11 +280,14 @@ export function PlaygroundPage({
 
   // Auto-resize composer textarea
   useEffect(() => {
+    if (!isActive) return;
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
-  }, [input]);
+    if (el.scrollHeight > 0) {
+      el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
+    }
+  }, [input, isActive]);
 
   // Keep thread scrolled to latest token
   useEffect(() => {
@@ -306,7 +313,11 @@ export function PlaygroundPage({
     return idx >= 0 ? idx + 1 : null;
   }, [assistantMessages, inspectedMessage]);
 
-  const sendMessage = async (rawText: string, overrideProfile?: BifrostProfile) => {
+  const sendMessage = async (
+    rawText: string,
+    overrideProfile?: BifrostProfile,
+    options?: { singleTurn?: boolean }
+  ) => {
     const text = rawText.trim();
     if (!text || running) return;
 
@@ -344,12 +355,14 @@ export function PlaygroundPage({
       streaming: true,
     };
 
-    const history: ChatMessage[] = [
-      ...messages
-        .filter((m) => !m.error && m.content.trim().length > 0)
-        .map((m) => ({ role: m.role, content: m.content })),
-      { role: "user", content: text },
-    ];
+    const history: ChatMessage[] = options?.singleTurn
+      ? [{ role: "user", content: text }]
+      : [
+          ...messages
+            .filter((m) => !m.error && m.content.trim().length > 0)
+            .map((m) => ({ role: m.role, content: m.content })),
+          { role: "user", content: text },
+        ];
 
     setMessages((prev) => [...prev, userMsg, assistantPlaceholder]);
     setSelectedId(assistantId);
@@ -404,15 +417,20 @@ export function PlaygroundPage({
         );
       } else {
         const msg = err instanceof Error ? err.message : "Request failed";
+        const errStatus = err instanceof ApiError ? err.status : null;
         toast(msg, "error");
         setMessages((prev) =>
           prev.map((m) =>
-            m.id === assistantId ? { ...m, elapsedMs: elapsed, streaming: false, error: msg } : m
+            m.id === assistantId
+              ? { ...m, elapsedMs: elapsed, streaming: false, error: msg, errorStatus: errStatus }
+              : m
           )
         );
       }
     } finally {
-      setRunning(false);
+      if (abortRef.current === controller) {
+        setRunning(false);
+      }
     }
   };
 
@@ -459,6 +477,7 @@ export function PlaygroundPage({
     streaming: inspectedMessage?.streaming ?? false,
     turnNumber: inspectedTurnNumber,
     error: inspectedMessage?.error ?? null,
+    errorStatus: inspectedMessage?.errorStatus ?? null,
     stopped: inspectedMessage?.stopped ?? false,
     elapsedMs: inspectedMessage?.elapsedMs ?? null,
   };
@@ -586,7 +605,11 @@ export function PlaygroundPage({
               <motion.button
                 type="button"
                 whileTap={{ scale: 0.97 }}
-                onClick={() => void sendMessage(PARAPHRASE_PRESET.prompt, PARAPHRASE_PRESET.profile)}
+                onClick={() =>
+                  void sendMessage(PARAPHRASE_PRESET.prompt, PARAPHRASE_PRESET.profile, {
+                    singleTurn: true,
+                  })
+                }
                 className="mt-4 inline-flex items-center gap-2 rounded-full border border-emerald-600/25 bg-emerald-600/10 px-3.5 py-1.5 font-mono text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-600/15 focus:outline-none focus-visible:ring-1 focus-visible:ring-emerald-500/60 dark:border-emerald-500/25 dark:bg-emerald-500/10 dark:text-emerald-400"
               >
                 <Sparkles className="h-3.5 w-3.5" />
@@ -723,7 +746,9 @@ export function PlaygroundPage({
                   <button
                     type="button"
                     onClick={() =>
-                      void sendMessage(PARAPHRASE_PRESET.prompt, PARAPHRASE_PRESET.profile)
+                      void sendMessage(PARAPHRASE_PRESET.prompt, PARAPHRASE_PRESET.profile, {
+                        singleTurn: true,
+                      })
                     }
                     className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface px-2.5 py-1 font-mono text-[10px] text-ink-muted transition-colors hover:border-emerald-500/40 hover:text-positive focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
                   >
@@ -751,7 +776,7 @@ export function PlaygroundPage({
                 aria-label="Prompt composer"
                 className="max-h-[200px] w-full resize-none bg-transparent px-4 pb-2 pt-3.5 text-[13.5px] leading-relaxed text-ink placeholder:text-ink-faint outline-none"
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     void sendMessage(input);
                   }

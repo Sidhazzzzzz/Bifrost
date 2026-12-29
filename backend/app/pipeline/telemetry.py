@@ -41,6 +41,7 @@ class TelemetryRecord:
     finish_reasons: list[str] = field(default_factory=lambda: ["stop"])
     stage_timings: dict[str, float] = field(default_factory=dict)
     diff_payload: dict[str, Any] = field(default_factory=dict)
+    accounting_date: str | None = None
 
 
 def build_genai_attributes(record: TelemetryRecord) -> dict[str, Any]:
@@ -91,7 +92,7 @@ async def persist_request_telemetry(
         return
 
     now = datetime.now(UTC)
-    today = now.date().isoformat()
+    today = record.accounting_date or now.date().isoformat()
     tokens_saved = max(0, record.tokens_in_orig - record.tokens_in_sent)
     cost_saved = max(0.0, record.cost_baseline_usd - record.cost_actual_usd)
     cache_hit_inc = 1 if record.cache_status in {"L1_EXACT", "L2_SEMANTIC", "HIT"} else 0

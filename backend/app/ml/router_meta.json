@@ -17,10 +17,14 @@
   },
   "dataset": {
     "total": 624,
-    "train": 499,
-    "test": 125,
+    "train": 493,
+    "test": 131,
+    "test_fast": 57,
+    "test_frontier": 74,
     "fast": 312,
     "frontier": 312,
+    "unique_groups": 304,
+    "split_strategy": "GroupShuffleSplit(80/20) + StratifiedGroupKFold(5)",
     "categories": {
       "qa": 48,
       "summarization": 48,
@@ -37,14 +41,29 @@
     }
   },
   "metrics": {
-    "accuracy": 0.944,
-    "precision": 0.9661,
-    "recall": 0.9194,
-    "f1": 0.9421,
+    "accuracy": 0.9313,
+    "precision": 0.9577,
+    "recall": 0.9189,
+    "f1": 0.9379,
     "roc_auc": 0.9877,
-    "brier_score": 0.05,
-    "cv_f1_mean": 0.9149,
-    "cv_f1_std": 0.027
+    "brier_score": 0.0491,
+    "cv_f1_mean": 0.9168,
+    "cv_f1_std": 0.0266
+  },
+  "baseline_metrics": {
+    "name": "rule_based_structural",
+    "rule": "has_code_block >= 1.0 or reasoning_keyword_density >= 0.35 or norm_token_count >= 0.06",
+    "accuracy": 0.9084,
+    "precision": 0.9697,
+    "recall": 0.8649,
+    "f1": 0.9143
+  },
+  "probability_quantiles": {
+    "min": 0.037,
+    "p25": 0.151,
+    "p50": 0.716,
+    "p75": 0.982,
+    "max": 1.0
   },
   "profile_thresholds": {
     "eco": 0.72,
@@ -54,6 +73,6 @@
   },
   "escalation_margin": 0.08,
   "onnx_size_bytes": 5466,
-  "ort_max_abs_diff": 1.2e-07,
+  "ort_max_abs_diff": 1.8e-07,
   "seed": 42
 }

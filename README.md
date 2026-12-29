@@ -1,6 +1,6 @@
 # Bifrost v2
 
-OpenAI-compatible LLM gateway that cuts API spend and protects sensitive prompts through PII/secret redaction, 2-tier semantic caching, deterministic token compression, and calibrated ONNX fast/frontier routing — with a real-time React observability dashboard and SSE playground.
+OpenAI-compatible LLM gateway that cuts API spend and protects sensitive prompts through PII/secret redaction, 2-tier semantic caching, deterministic token compression, and an L2-regularized ONNX logistic fast/frontier router — with a real-time React observability dashboard and SSE playground.
 
 ```mermaid
 flowchart LR
@@ -19,8 +19,8 @@ flowchart LR
 
 - **SSRF Protection with DNS Pinning:** Custom `X-Upstream-URL` targets enforce `http`/`https` only, resolve DNS asynchronously, reject non-global IPs (`not ip.is_global` — blocking loopback, RFC 1918, link-local/metadata, and CGNAT `100.64.0.0/10`), and pin the validated IP at connect time over HTTP/1.1 to close the DNS TOCTOU gap without breaking HTTP/2 `:authority`.
 - **Zero-Storage BYOK & SHA-256 Virtual Keys:** `X-Provider-Key` headers stay in memory only and are scrubbed from `structlog` processors. Virtual `bf_live_*` keys store only SHA-256 digests (`key_hash`) with prefix indexing, soft revocation, per-key RPM sliding windows in Redis (fail-open on Redis outage), and daily USD budget caps.
-- **Strict Tenant & Workspace Isolation:** Every cache key scopes on `(tenant_id, model_requested, profile, system_prompt_hash, max_tokens, response_format, stop, seed)`. Self-serve private workspaces (`POST /api/workspaces`, IP rate-limited at 5/min) isolate traces, metrics, and keys in Postgres.
-- **Bounded-RAM ML Stack (<512 MB):** Runs a single Uvicorn worker (`WEB_CONCURRENCY=1`), `fastembed` `BAAI/bge-small-en-v1.5` (`threads=2`) off the event loop via `asyncio.to_thread`, a `~5.5 KB` (5,466 bytes) ONNX logistic router (`router.onnx`), and a global L2 in-memory ring buffer capped at 1,000 entries with LRU eviction plus Redis `MGET` hydration.
+- **Strict Tenant & Workspace Isolation:** Every cache key scopes on `(tenant_id, mode, upstream_host, model_requested, profile, system_prompt_hash, sampling_params)`. Anonymous sandbox mode is **read-only** for keys and omits prompt previews on trace reads, with RPM rate limits scoped per client IP; self-serve **Private Workspaces** (`POST /api/workspaces`, IP rate-limited at 5/min) provision isolated `bf_live_*` tenants with private traces, metrics, and keys in Postgres.
+- **Bounded-Memory ML Stack:** Runs a single Uvicorn worker (`WEB_CONCURRENCY=1`), `fastembed` `BAAI/bge-small-en-v1.5` (`threads=2`) off the event loop via `asyncio.to_thread`, a `~5.5 KB` (5,466 bytes) ONNX logistic router (`router.onnx`), and a global L2 in-memory ring buffer capped at 1,000 entries with LRU eviction plus Redis `MGET` hydration (peak container RSS has not yet been benchmarked via `docker stats`).
 - **True Zero-Buffer SSE & Half-Open Circuit Breakers:** Per-provider breakers (`CLOSED` → `OPEN` after 5 consecutive 5xx/timeout failures → `HALF_OPEN` after 30s) release probes cleanly on client disconnect (`CancelledError` / `GeneratorExit`) and skip cache writes on incomplete streams.
 - **OWASP Hardening:** Pure ASGI security-headers middleware (`nosniff`, `DENY`, `strict-origin-when-cross-origin`, `Permissions-Policy`, strict API CSP), explicit CORS allowlists, `--no-server-header` on Uvicorn, and 2 MB body size cap (`413`).
 
@@ -50,14 +50,17 @@ Measured against the running Docker Compose stack (`http://backend:8000`) with `
 
 ### ONNX Complexity Router (`router_meta.json`)
 
-Trained via [train_router.py](backend/ml/train_router.py) on **624 balanced prompts** (312 `fast` / 312 `frontier`, including 144 ambiguous boundary prompts) using `BAAI/bge-small-en-v1.5` (384-d, unscaled unit-norm) + 6 standardized structural features (390-d total) with L2-regularized `LogisticRegression(C=0.25)`. Artifact: [router.onnx](backend/app/ml/router.onnx) (**5,466 bytes / ~5.5 KB**, ORT max abs diff `1.19e-07`, rounded `1.2e-07` in `router_meta.json`).
+Trained via [train_router.py](backend/ml/train_router.py) on **624 balanced prompts** across **304 unique source groups** (312 `fast` / 312 `frontier`, including 144 ambiguous boundary prompts) using `BAAI/bge-small-en-v1.5` (384-d, unscaled unit-norm) + 6 standardized structural features (390-d total) with an **L2-regularized ONNX logistic router** (`LogisticRegression(C=0.25)`; Brier score reported; **no post-hoc calibrator fitted**). All template variants of a source item stay in the same group using `GroupShuffleSplit(80/20)` and 5-fold `StratifiedGroupKFold` so train/test and CV splits have zero template leakage. Artifact: [router.onnx](backend/app/ml/router.onnx) (**5,466 bytes / ~5.5 KB**, ORT max abs diff `1.79e-07`, rounded `1.8e-07` in `router_meta.json`).
 
-| Split | 5-Fold CV F1 | Test Acc | Precision | Recall | F1 | ROC-AUC | Brier | Size |
+| Model (same grouped split: 493 train / 131 test) | 5-Fold Group CV F1 | Test Acc | Precision | Recall | F1 | ROC-AUC | Brier | Size |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 499 train / 125 test | 0.9149 ± 0.0270 | 0.9440 | 0.9661 | 0.9194 | 0.9421 | 0.9877 | 0.0500 | ~5.5 KB |
+| L2-regularized ONNX logistic router | 0.9168 ± 0.0266 | 0.9313 | 0.9577 | 0.9189 | 0.9379 | 0.9877 | 0.0491 | ~5.5 KB |
+| Rule-based structural baseline\* | — | 0.9084 | 0.9697 | 0.8649 | 0.9143 | — | — | 0 B |
 
-- **Probability quantiles (held-out test):** `min=0.035`, `p25=0.119`, `p50=0.321`, `p75=0.962`, `max=1.000`.
-- **Profile thresholds:** `quality=0.25`, `balanced=0.50`, `eco=0.72`, `aggressive=0.80` (with a `0.08` low-confidence escalation band and automatic escalation when `tools` are present).
+\*Rule-based baseline predicts `frontier` when `has_code_block >= 1.0 or reasoning_keyword_density >= 0.35 or norm_token_count >= 0.06`. On the same 131-sample grouped test split (`57` fast / `74` frontier), adding `bge-small` embeddings + L2 logistic regression improves accuracy by `+0.0229`, recall by `+0.0540`, and F1 by `+0.0236` over the rule-based baseline.
+
+- **Probability quantiles (held-out grouped test):** `min=0.037`, `p25=0.151`, `p50=0.716`, `p75=0.982`, `max=1.000`.
+- **Profile thresholds:** `quality=0.25`, `balanced=0.50`, `eco=0.72`, `aggressive=0.80` (with a `0.08` low-confidence escalation band and automatic escalation when `tools` or legacy `functions` are present).
 - These metrics reflect a curated synthetic prompt dataset rather than production traffic guarantees.
 
 ## Quickstart

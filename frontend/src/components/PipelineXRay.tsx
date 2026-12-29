@@ -11,12 +11,19 @@ export const PROFILE_THRESHOLDS: Record<BifrostProfile, number> = {
   aggressive: 0.8,
 };
 
-const FAST_MODELS = new Set([
+const FAST_MODEL_PREFIXES = [
   "gpt-4o-mini",
-  "claude-3-5-haiku",
+  "claude-haiku-5-5",
   "gemini-2.5-flash",
   "sandbox-fast",
-]);
+];
+
+function isFastModel(model: string): boolean {
+  const lower = model.toLowerCase();
+  return FAST_MODEL_PREFIXES.some(
+    (prefix) => lower === prefix || lower.startsWith(`${prefix}-`) || lower.startsWith(`${prefix}@`)
+  );
+}
 
 type StageTone = "armed" | "active" | "emerald" | "amber" | "neutral" | "rose";
 
@@ -62,6 +69,7 @@ export interface PipelineXRayProps {
   streaming: boolean;
   turnNumber: number | null;
   error: string | null;
+  errorStatus?: number | null;
   stopped: boolean;
   elapsedMs: number | null;
 }
@@ -93,6 +101,7 @@ export function PipelineXRay({
   streaming,
   turnNumber,
   error,
+  errorStatus = null,
   stopped,
   elapsedMs,
 }: PipelineXRayProps) {
@@ -101,203 +110,281 @@ export function PipelineXRay({
   const [copiedJson, setCopiedJson] = useState(false);
 
   const threshold = PROFILE_THRESHOLDS[profile];
-  const hasResponse = headers !== null;
-  const isCacheHit = headers?.cache === "L1_EXACT" || headers?.cache === "L2_SEMANTIC";
-  const tokensSaved = headers?.tokensSaved ? Number(headers.tokensSaved) : 0;
-  const costSaved = headers?.costSavedUsd ? Number(headers.costSavedUsd) : 0;
-  const redactions = headers?.redactions ? Number(headers.redactions) : 0;
+  const hasResponse = Boolean(headers?.traceId);
+  const blockedBeforePipeline =
+    Boolean(error) &&
+    !hasResponse &&
+    (errorStatus === 401 || errorStatus === 413 || errorStatus === 429);
+  const unknownFailure = Boolean(error) && !hasResponse && !blockedBeforePipeline;
+  const isCacheHit = hasResponse && (headers?.cache === "L1_EXACT" || headers?.cache === "L2_SEMANTIC");
+  const tokensSaved = hasResponse && headers?.tokensSaved ? Number(headers.tokensSaved) : 0;
+  const costSaved = hasResponse && headers?.costSavedUsd ? Number(headers.costSavedUsd) : 0;
+  const redactions = hasResponse && headers?.redactions ? Number(headers.redactions) : 0;
   const complexityNum =
+    hasResponse &&
     headers?.complexityScore !== null &&
     headers?.complexityScore !== undefined &&
     headers.complexityScore !== ""
       ? Math.max(0, Math.min(1, Number(headers.complexityScore)))
       : null;
   const similarityPct =
+    hasResponse &&
     headers?.similarity !== null &&
     headers?.similarity !== undefined &&
     headers.similarity !== ""
       ? (Number(headers.similarity) * 100).toFixed(1)
       : null;
-  const servedTier = headers?.modelServed
-    ? FAST_MODELS.has(headers.modelServed)
-      ? "fast"
-      : "frontier"
-    : null;
-  const escalated = headers?.escalated === "true";
+  const servedTier =
+    hasResponse && headers?.modelServed
+      ? isFastModel(headers.modelServed)
+        ? "fast"
+        : "frontier"
+      : null;
+  const escalated = hasResponse && headers?.escalated === "true";
 
   const stages: PipelineStage[] = [
     {
       index: 1,
       name: "Guard & Auth",
-      subtitle: hasResponse
-        ? headers.mode === "live"
-          ? "BYOK key · SSRF check"
-          : "Sandbox tenant · RPM"
-        : byokActive
-          ? "BYOK · SSRF guard"
-          : "SHA-256 · RPM cap",
-      badge: error && !hasResponse ? "Blocked" : hasResponse ? "Passed" : streaming ? "Checking" : "Armed",
-      tone: error && !hasResponse ? "rose" : hasResponse ? "emerald" : streaming ? "active" : "armed",
+      subtitle: blockedBeforePipeline
+        ? "Rejected before pipeline"
+        : unknownFailure
+          ? "Telemetry unavailable"
+          : hasResponse
+            ? headers!.mode === "live"
+              ? "BYOK key · SSRF check"
+              : "Sandbox tenant · RPM"
+            : byokActive
+              ? "BYOK · SSRF guard"
+              : "SHA-256 · RPM cap",
+      badge: blockedBeforePipeline
+        ? "Blocked"
+        : unknownFailure
+          ? "Unknown"
+          : hasResponse
+            ? "Passed"
+            : streaming
+              ? "Checking"
+              : "Armed",
+      tone: blockedBeforePipeline
+        ? "rose"
+        : unknownFailure
+          ? "neutral"
+          : hasResponse
+            ? "emerald"
+            : streaming
+              ? "active"
+              : "armed",
     },
     {
       index: 2,
       name: "PII Redactor",
-      subtitle: hasResponse
-        ? redactions > 0
-          ? "Secrets masked pre-dispatch"
-          : "No secrets or PII detected"
-        : "API keys, JWT, PII",
-      badge: hasResponse
-        ? redactions > 0
-          ? `${redactions} masked`
-          : "0 PII"
-        : streaming
-          ? "Scanning"
-          : "Armed",
-      tone: hasResponse
-        ? redactions > 0
-          ? "amber"
-          : "emerald"
-        : streaming
-          ? "active"
-          : "armed",
+      subtitle: blockedBeforePipeline
+        ? "Not reached"
+        : unknownFailure
+          ? "Telemetry unavailable"
+          : hasResponse
+            ? redactions > 0
+              ? "Secrets masked pre-dispatch"
+              : "No secrets or PII detected"
+            : "API keys, JWT, PII",
+      badge: blockedBeforePipeline
+        ? "Skipped"
+        : unknownFailure
+          ? "Unknown"
+          : hasResponse
+            ? redactions > 0
+              ? `${redactions} masked`
+              : "0 PII"
+            : streaming
+              ? "Scanning"
+              : "Armed",
+      tone: blockedBeforePipeline || unknownFailure
+        ? "neutral"
+        : hasResponse
+          ? redactions > 0
+            ? "amber"
+            : "emerald"
+          : streaming
+            ? "active"
+            : "armed",
     },
     {
       index: 3,
       name: "Semantic Cache",
-      subtitle: hasResponse
-        ? headers.cache === "L1_EXACT"
-          ? "Exact SHA-256 Redis hit"
-          : headers.cache === "L2_SEMANTIC"
-            ? "bge-small cosine match"
-            : headers.cache === "BYPASS"
-              ? "Skipped by request flag"
-              : "No match in L1 or L2"
-        : cacheBypass
-          ? "Skipped on next send"
-          : "L1 Redis + L2 vector",
-      badge: hasResponse
-        ? headers.cache === "L1_EXACT"
-          ? "L1 100%"
-          : headers.cache === "L2_SEMANTIC"
-            ? similarityPct
-              ? `L2 ${similarityPct}%`
-              : "L2 Hit"
-            : headers.cache === "BYPASS"
+      subtitle: blockedBeforePipeline
+        ? "Not reached"
+        : unknownFailure
+          ? "Telemetry unavailable"
+          : hasResponse
+            ? headers!.cache === "L1_EXACT"
+              ? "Exact SHA-256 Redis hit"
+              : headers!.cache === "L2_SEMANTIC"
+                ? "bge-small cosine match"
+                : headers!.cache === "BYPASS"
+                  ? "Skipped by request flag"
+                  : "No match in L1 or L2"
+            : cacheBypass
+              ? "Skipped on next send"
+              : "L1 Redis + L2 vector",
+      badge: blockedBeforePipeline
+        ? "Skipped"
+        : unknownFailure
+          ? "Unknown"
+          : hasResponse
+            ? headers!.cache === "L1_EXACT"
+              ? "L1 100%"
+              : headers!.cache === "L2_SEMANTIC"
+                ? similarityPct
+                  ? `L2 ${similarityPct}%`
+                  : "L2 Hit"
+                : headers!.cache === "BYPASS"
+                  ? "Bypassed"
+                  : "Miss"
+            : cacheBypass
               ? "Bypassed"
-              : "Miss"
-        : cacheBypass
-          ? "Bypassed"
-          : streaming
-            ? "Lookup"
-            : "L1+L2 armed",
-      tone: hasResponse
-        ? isCacheHit
-          ? "emerald"
-          : headers.cache === "BYPASS"
+              : streaming
+                ? "Lookup"
+                : "L1+L2 armed",
+      tone: blockedBeforePipeline || unknownFailure
+        ? "neutral"
+        : hasResponse
+          ? isCacheHit
+            ? "emerald"
+            : headers!.cache === "BYPASS"
+              ? "amber"
+              : "neutral"
+          : cacheBypass
             ? "amber"
-            : "neutral"
-        : cacheBypass
-          ? "amber"
-          : streaming
-            ? "active"
-            : "armed",
+            : streaming
+              ? "active"
+              : "armed",
     },
     {
       index: 4,
       name: "Token Compressor",
-      subtitle: hasResponse
-        ? isCacheHit
-          ? "Short-circuited on cache hit"
-          : tokensSaved > 0
-            ? `${profile} pass · code safe`
-            : "No reducible filler found"
-        : profile === "aggressive"
-          ? "Aggressive filler pruning"
-          : "Safe · preserves code",
-      badge: hasResponse
-        ? isCacheHit
-          ? `${tokensSaved} saved`
-          : tokensSaved > 0
-            ? `-${tokensSaved} tok`
-            : "0 saved"
-        : streaming
-          ? "Ready"
-          : profile === "aggressive"
-            ? "Aggressive"
-            : "Safe",
-      tone: hasResponse
-        ? tokensSaved > 0
-          ? "emerald"
-          : "neutral"
-        : streaming
-          ? "active"
-          : "armed",
-    },
-    {
-      index: 5,
-      name: "ONNX Router",
-      subtitle: hasResponse
-        ? escalated
-          ? "Escalated to frontier tier"
-          : isCacheHit
-            ? "Reused cached route"
-            : `${profile} · cutoff ${threshold.toFixed(2)}`
-        : routePin
-          ? `Pinned to ${modelRequested}`
-          : `${profile} · cutoff ${threshold.toFixed(2)}`,
-      badge: hasResponse
-        ? headers.modelServed ?? modelRequested
-        : routePin
-          ? "Pinned"
-          : streaming
-            ? "Scoring"
-            : "Armed",
-      tone: hasResponse
-        ? escalated
-          ? "amber"
-          : servedTier === "fast"
+      subtitle: blockedBeforePipeline
+        ? "Not reached"
+        : unknownFailure
+          ? "Telemetry unavailable"
+          : hasResponse
+            ? isCacheHit
+              ? "Short-circuited on cache hit"
+              : tokensSaved > 0
+                ? `${profile} pass · code safe`
+                : "No reducible filler found"
+            : profile === "aggressive"
+              ? "Aggressive filler pruning"
+              : "Safe · preserves code",
+      badge: blockedBeforePipeline
+        ? "Skipped"
+        : unknownFailure
+          ? "Unknown"
+          : hasResponse
+            ? isCacheHit
+              ? `${tokensSaved} saved`
+              : tokensSaved > 0
+                ? `-${tokensSaved} tok`
+                : "0 saved"
+            : streaming
+              ? "Ready"
+              : profile === "aggressive"
+                ? "Aggressive"
+                : "Safe",
+      tone: blockedBeforePipeline || unknownFailure
+        ? "neutral"
+        : hasResponse
+          ? tokensSaved > 0
             ? "emerald"
             : "neutral"
-        : routePin
-          ? "amber"
           : streaming
             ? "active"
             : "armed",
     },
     {
+      index: 5,
+      name: "ONNX Router",
+      subtitle: blockedBeforePipeline
+        ? "Not reached"
+        : unknownFailure
+          ? "Telemetry unavailable"
+          : hasResponse
+            ? escalated
+              ? "Escalated to frontier tier"
+              : isCacheHit
+                ? "Reused cached route"
+                : `${profile} · cutoff ${threshold.toFixed(2)}`
+            : routePin
+              ? `Pinned to ${modelRequested}`
+              : `${profile} · cutoff ${threshold.toFixed(2)}`,
+      badge: blockedBeforePipeline
+        ? "Skipped"
+        : unknownFailure
+          ? "Unknown"
+          : hasResponse
+            ? headers!.modelServed ?? modelRequested
+            : routePin
+              ? "Pinned"
+              : streaming
+                ? "Scoring"
+                : "Armed",
+      tone: blockedBeforePipeline || unknownFailure
+        ? "neutral"
+        : hasResponse
+          ? escalated
+            ? "amber"
+            : servedTier === "fast"
+              ? "emerald"
+              : "neutral"
+          : routePin
+            ? "amber"
+            : streaming
+              ? "active"
+              : "armed",
+    },
+    {
       index: 6,
       name: "Upstream / SSE",
-      subtitle: hasResponse
-        ? isCacheHit
-          ? stream
-            ? "Replayed from cache (SSE)"
-            : "Served from cache (JSON)"
-          : headers.mode === "live"
-            ? "Proxied via BYOK provider"
-            : "Deterministic sandbox mock"
-        : `${stream ? "SSE stream" : "JSON"} · ${byokActive ? "Live BYOK" : "Sandbox"}`,
-      badge: error
-        ? "Error"
-        : stopped
-          ? "Stopped"
-          : streaming
-            ? "Streaming"
-            : hasResponse
-              ? "Complete"
-              : stream
-                ? "SSE ready"
-                : "JSON ready",
-      tone: error
-        ? "rose"
-        : stopped
-          ? "amber"
-          : streaming
-            ? "active"
-            : hasResponse
-              ? "emerald"
-              : "armed",
-      timing: headers?.overheadMs ? `${headers.overheadMs}ms overhead` : undefined,
+      subtitle: blockedBeforePipeline
+        ? "Not reached"
+        : unknownFailure
+          ? errorStatus
+            ? `Request failed (HTTP ${errorStatus})`
+            : "Request failed · no trace headers"
+          : hasResponse
+            ? isCacheHit
+              ? stream
+                ? "Replayed from cache (SSE)"
+                : "Served from cache (JSON)"
+              : headers!.mode === "live"
+                ? "Proxied via BYOK provider"
+                : "Deterministic sandbox mock"
+            : `${stream ? "SSE stream" : "JSON"} · ${byokActive ? "Live BYOK" : "Sandbox"}`,
+      badge: blockedBeforePipeline
+        ? "Skipped"
+        : error
+          ? "Error"
+          : stopped
+            ? "Stopped"
+            : streaming
+              ? "Streaming"
+              : hasResponse
+                ? "Complete"
+                : stream
+                  ? "SSE ready"
+                  : "JSON ready",
+      tone: blockedBeforePipeline
+        ? "neutral"
+        : error
+          ? "rose"
+          : stopped
+            ? "amber"
+            : streaming
+              ? "active"
+              : hasResponse
+                ? "emerald"
+                : "armed",
+      timing: hasResponse && headers?.overheadMs ? `${headers.overheadMs}ms overhead` : undefined,
     },
   ];
 
@@ -461,7 +548,7 @@ export function PipelineXRay({
                 costSaved > 0 ? "text-positive" : "text-ink"
               }`}
             >
-              {hasResponse ? (costSaved > 0 ? `-$${headers.costSavedUsd}` : "$0.00") : "$0.00"}
+              {hasResponse ? (costSaved > 0 ? `-$${headers?.costSavedUsd}` : "$0.00") : "$0.00"}
             </dd>
           </div>
           <div className="px-3 py-3">
@@ -477,7 +564,7 @@ export function PipelineXRay({
           <div className="px-3 py-3 pr-5">
             <dt className="font-mono text-[10px] uppercase text-ink-faint">Overhead</dt>
             <dd className="metric-num mt-1 text-sm font-semibold text-ink">
-              {headers?.overheadMs ? `${headers.overheadMs}ms` : "Ready"}
+              {hasResponse && headers?.overheadMs ? `${headers.overheadMs}ms` : blockedBeforePipeline || unknownFailure ? "—" : "Ready"}
             </dd>
           </div>
         </dl>

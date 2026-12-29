@@ -2,7 +2,7 @@ import json
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -13,7 +13,7 @@ from app.config import Settings
 from app.db.models import ApiKey, DailyUsage, RequestLog, Tenant, generate_virtual_key
 from app.db.session import create_engine, create_session_factory, init_db
 from app.main import create_app
-from app.pipeline.cache import MAX_L2_QUERY_CHARS, SemanticCache
+from app.pipeline.cache import MAX_L2_QUERY_CHARS, SemanticCache, _embedding_query_text
 from app.pipeline.compressor import compress_messages
 from app.pipeline.embedder import EmbeddingEngine
 
@@ -304,6 +304,20 @@ async def test_cache_bypass_conditions(cache_env: tuple) -> None:
     )
     assert r_tools.headers["X-Bifrost-Cache"] == "BYPASS"
 
+    r_funcs = await client.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={**base, "functions": [{"name": "get_weather"}]},
+    )
+    assert r_funcs.headers["X-Bifrost-Cache"] == "BYPASS"
+
+    r_fc = await client.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={**base, "function_call": {"name": "get_weather"}},
+    )
+    assert r_fc.headers["X-Bifrost-Cache"] == "BYPASS"
+
     r_n = await client.post(
         "/v1/chat/completions", headers=headers, json={**base, "n": 2}
     )
@@ -489,3 +503,337 @@ def test_compressor_perf_hello_world_and_inline_code() -> None:
     )
     assert "Hello world" in res.messages[0]["content"]
     assert "`in order to  keep`" in res.messages[0]["content"]
+
+
+async def test_custom_upstream_and_anon_byok_never_cached_or_leaked(cache_env: tuple) -> None:
+    app, client, session_factory, _, _, key_a, key_b = cache_env
+    calls = 0
+
+    def _custom_upstream(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "id": f"chatcmpl-custom-{calls}",
+                "object": "chat.completion",
+                "created": 1735689600,
+                "model": "gpt-4o",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": f"Secret reply #{calls}"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
+            },
+        )
+
+    app.state.http_client = httpx.AsyncClient(transport=httpx.MockTransport(_custom_upstream))
+    fake_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 443))]
+    payload = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "Sensitive prompt from user one"}],
+    }
+
+    with patch("asyncio.BaseEventLoop.getaddrinfo", new=AsyncMock(return_value=fake_addrinfo)):
+        r1 = await client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {key_a}",
+                "X-Provider-Key": "provider-key-a",
+                "X-Upstream-URL": "https://custom.example.com/v1",
+            },
+            json=payload,
+        )
+        r2 = await client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {key_a}",
+                "X-Provider-Key": "provider-key-a",
+                "X-Upstream-URL": "https://custom.example.com/v1",
+            },
+            json=payload,
+        )
+        # Another user on the same custom upstream must never see r1's reply.
+        r3 = await client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {key_b}",
+                "X-Provider-Key": "provider-key-b",
+                "X-Upstream-URL": "https://custom.example.com/v1",
+            },
+            json=payload,
+        )
+        # Anonymous live BYOK must not cache or persist prompt previews into sandbox logs.
+        anon = await client.post(
+            "/v1/chat/completions",
+            headers={"X-Provider-Key": "anon-provider-key"},
+            json={
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": "PRIVATE_ANON_BYOK_PROMPT"}],
+            },
+        )
+
+    assert r1.headers["X-Bifrost-Cache"] == "BYPASS"
+    assert r2.headers["X-Bifrost-Cache"] == "BYPASS"
+    assert r3.headers["X-Bifrost-Cache"] == "BYPASS"
+    assert r1.json()["choices"][0]["message"]["content"] == "Secret reply #1"
+    assert r2.json()["choices"][0]["message"]["content"] == "Secret reply #2"
+    assert r3.json()["choices"][0]["message"]["content"] == "Secret reply #3"
+
+    assert anon.headers["X-Bifrost-Cache"] == "BYPASS"
+    anon_trace = anon.headers["X-Bifrost-Trace-Id"]
+    async with session_factory() as session:
+        log = await session.get(RequestLog, anon_trace)
+        assert log is not None
+        assert "PRIVATE_ANON_BYOK_PROMPT" not in (log.diff_payload_json or "")
+
+
+async def test_cache_scope_separates_sandbox_and_live_modes(cache_env: tuple) -> None:
+    _, _, _, _, cache, _, _ = cache_env
+    messages = [{"role": "user", "content": "Explain consistent hashing."}]
+    completion = {
+        "id": "chatcmpl-sbx",
+        "object": "chat.completion",
+        "model": "gpt-4o",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "Sandbox mock"},
+                "finish_reason": "stop",
+            }
+        ],
+    }
+    await cache.store(
+        tenant_id="tenant-mode-test",
+        model_requested="gpt-4o",
+        profile="balanced",
+        messages=messages,
+        completion=completion,
+        model_served="gpt-4o",
+        tokens_out=2,
+        mode="sandbox",
+    )
+    sbx_hit = await cache.lookup(
+        tenant_id="tenant-mode-test",
+        model_requested="gpt-4o",
+        profile="balanced",
+        messages=messages,
+        mode="sandbox",
+    )
+    live_miss = await cache.lookup(
+        tenant_id="tenant-mode-test",
+        model_requested="gpt-4o",
+        profile="balanced",
+        messages=messages,
+        mode="live",
+    )
+    assert sbx_hit.status == "L1_EXACT"
+    assert live_miss.status == "MISS"
+
+
+def test_compressor_preserves_tool_history_and_python_indentation() -> None:
+    # Build > ACTIVE_WINDOW_TURNS messages containing repeated turns + tool_calls + tool reply.
+    repeated_user = {"role": "user", "content": "Check status"}
+    tool_call_msg = {
+        "role": "assistant",
+        "content": "Calling tool now.   In order to check status:",
+        "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "status", "arguments": "{}"}}
+        ],
+    }
+    tool_reply = {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "In order to report:   ok   please note that ready",
+    }
+    messages = [
+        repeated_user,
+        tool_call_msg,
+        tool_reply,
+        {"role": "assistant", "content": "Turn 1"},
+        {"role": "user", "content": "Turn 2"},
+        {"role": "assistant", "content": "Turn 3"},
+        {"role": "user", "content": "Turn 4"},
+        {"role": "assistant", "content": "Turn 5"},
+        repeated_user,
+        {"role": "assistant", "content": "Final turn"},
+    ]
+    res = compress_messages(messages, profile="aggressive")
+    assert len(res.messages) == len(messages)
+    assert res.messages[1] == tool_call_msg
+    assert res.messages[2] == tool_reply
+
+    indented = (
+        "Hello there, in order to fix this function:\n"
+        "def add(a, b):\n"
+        "    if a > 0:\n"
+        "        return a  +  b\n"
+        "    return b"
+    )
+    res_indent = compress_messages([{"role": "user", "content": indented}], profile="balanced")
+    out = res_indent.messages[0]["content"]
+    assert "\n    if a > 0:\n" in out
+    assert "\n        return a + b\n" in out
+    assert "\n    return b" in out
+
+
+async def test_l2_eviction_during_embed_does_not_raise_key_error(cache_env: tuple) -> None:
+    _, _, _, _, cache, _, _ = cache_env
+    messages = [{"role": "user", "content": "Explain raft leader election"}]
+    completion = {
+        "id": "chatcmpl-evict",
+        "object": "chat.completion",
+        "model": "gpt-4o",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "Raft reply"},
+                "finish_reason": "stop",
+            }
+        ],
+    }
+    await cache.store(
+        tenant_id="tenant-evict",
+        model_requested="gpt-4o",
+        profile="balanced",
+        messages=messages,
+        completion=completion,
+        model_served="gpt-4o",
+        tokens_out=2,
+    )
+    orig_embed = cache._embedder.embed
+
+    async def _evicting_embed(text: str):
+        vec = await orig_embed(text)
+        # Simulate concurrent LRU eviction of both per-tenant ring and global LRU.
+        cache._l2.pop("tenant-evict", None)
+        cache._global_lru.clear()
+        return vec
+
+    cache._embedder.embed = _evicting_embed
+    try:
+        res = await cache.lookup(
+            tenant_id="tenant-evict",
+            model_requested="gpt-4o",
+            profile="balanced",
+            messages=[{"role": "user", "content": "Explain raft leader election!"}],
+        )
+    finally:
+        cache._embedder.embed = orig_embed
+    assert res.status in {"L2_SEMANTIC", "MISS"}
+
+
+async def test_multimodal_images_skip_l2_semantic_cache(cache_env: tuple) -> None:
+    _, client, _, _, _, key_a, _ = cache_env
+    hdrs = {"Authorization": f"Bearer {key_a}"}
+    img1 = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What is shown in this image?"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}},
+            ],
+        }
+    ]
+    img2 = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What is shown in this image?"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/dog.png"}},
+            ],
+        }
+    ]
+    r1 = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={"model": "sandbox-frontier", "messages": img1},
+    )
+    assert r1.headers["X-Bifrost-Cache"] == "MISS"
+
+    # Different image with identical text caption must NOT hit L2 semantic cache.
+    r2 = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={"model": "sandbox-frontier", "messages": img2},
+    )
+    assert r2.headers["X-Bifrost-Cache"] == "MISS"
+
+    # Exact same image + caption still hits L1 exact cache.
+    r3 = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={"model": "sandbox-frontier", "messages": img1},
+    )
+    assert r3.headers["X-Bifrost-Cache"] == "L1_EXACT"
+
+
+async def test_cache_scope_separates_sampling_params(cache_env: tuple) -> None:
+    _, client, _, _, _, key_a, _ = cache_env
+    hdrs = {"Authorization": f"Bearer {key_a}"}
+    base = {
+        "model": "sandbox-frontier",
+        "messages": [{"role": "user", "content": "List three prime numbers."}],
+    }
+    r1 = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={**base, "top_p": 0.9, "max_completion_tokens": 64, "temperature": 0.1},
+    )
+    assert r1.headers["X-Bifrost-Cache"] == "MISS"
+
+    r_top_p = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={**base, "top_p": 0.5, "max_completion_tokens": 64, "temperature": 0.1},
+    )
+    assert r_top_p.headers["X-Bifrost-Cache"] == "MISS"
+
+    r_mct = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={**base, "top_p": 0.9, "max_completion_tokens": 128, "temperature": 0.1},
+    )
+    assert r_mct.headers["X-Bifrost-Cache"] == "MISS"
+
+    r_temp = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={**base, "top_p": 0.9, "max_completion_tokens": 64, "temperature": 0.2},
+    )
+    assert r_temp.headers["X-Bifrost-Cache"] == "MISS"
+
+    r_pen = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={
+            **base,
+            "top_p": 0.9,
+            "max_completion_tokens": 64,
+            "temperature": 0.1,
+            "presence_penalty": 0.5,
+        },
+    )
+    assert r_pen.headers["X-Bifrost-Cache"] == "MISS"
+
+    r_same = await client.post(
+        "/v1/chat/completions",
+        headers=hdrs,
+        json={**base, "top_p": 0.9, "max_completion_tokens": 64, "temperature": 0.1},
+    )
+    assert r_same.headers["X-Bifrost-Cache"] == "L1_EXACT"
+
+
+def test_embedding_query_text_keeps_recent_turns() -> None:
+    old_history = [
+        {"role": "user", "content": "OLD_TURN " * 250},
+        {"role": "assistant", "content": "OLD_REPLY " * 100},
+        {"role": "user", "content": "LATEST_QUESTION_MARKER"},
+    ]
+    q = _embedding_query_text(old_history)
+    assert len(q) <= MAX_L2_QUERY_CHARS
+    assert "LATEST_QUESTION_MARKER" in q
+    assert "OLD_TURN" not in q
