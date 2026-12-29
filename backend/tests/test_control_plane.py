@@ -738,6 +738,78 @@ async def test_key_roles_owner_vs_member_and_last_owner_protection(cp_app: Any) 
 
 
 @pytest.mark.asyncio
+async def test_owner_and_admin_can_rotate_sole_owner_key(cp_app: Any) -> None:
+    transport = ASGITransport(app=cp_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        ws = (await client.post("/api/workspaces", json={"name": "Rotate WS"})).json()
+        owner_key_1 = ws["api_key"]
+        owner_hdr_1 = {"Authorization": f"Bearer {owner_key_1}"}
+        admin_hdr = {
+            "Authorization": "Bearer adm_secret_test_key",
+            "X-Tenant-Id": ws["tenant_id"],
+        }
+
+        initial = (await client.get("/api/keys", headers=owner_hdr_1)).json()
+        assert len(initial) == 1
+        owner_id_1 = initial[0]["id"]
+        assert initial[0]["role"] == "owner"
+
+        # Anonymous sandbox caller cannot rotate keys.
+        assert (await client.post(f"/api/keys/{owner_id_1}/rotate")).status_code == 403
+
+        # Member key cannot rotate keys.
+        child = (
+            await client.post(
+                "/api/keys",
+                json={"rpm_limit": 20, "daily_budget_usd": 1.5},
+                headers=owner_hdr_1,
+            )
+        ).json()
+        member_hdr = {"Authorization": f"Bearer {child['api_key']}"}
+        assert (
+            await client.post(f"/api/keys/{owner_id_1}/rotate", headers=member_hdr)
+        ).status_code == 403
+
+        # Owner rotates the sole owner key atomically.
+        rot_1 = await client.post(f"/api/keys/{owner_id_1}/rotate", headers=owner_hdr_1)
+        assert rot_1.status_code == 200
+        rot_1_body = rot_1.json()
+        owner_key_2 = rot_1_body["api_key"]
+        owner_id_2 = rot_1_body["id"]
+        owner_hdr_2 = {"Authorization": f"Bearer {owner_key_2}"}
+        assert owner_key_2.startswith("bf_live_")
+        assert owner_key_2 != owner_key_1
+        assert rot_1_body["role"] == "owner"
+        assert rot_1_body["rotated_from_id"] == owner_id_1
+        assert rot_1_body["rpm_limit"] == initial[0]["rpm_limit"]
+        assert rot_1_body["daily_budget_usd"] == initial[0]["daily_budget_usd"]
+
+        # Old key immediately returns 401; re-rotating a revoked key returns 400.
+        assert (await client.get("/api/keys", headers=owner_hdr_1)).status_code == 401
+        assert (
+            await client.post(f"/api/keys/{owner_id_1}/rotate", headers=owner_hdr_2)
+        ).status_code == 400
+
+        # New owner key works and can manage keys (mint another member key).
+        new_child = await client.post(
+            "/api/keys",
+            json={"rpm_limit": 15, "daily_budget_usd": 1.0},
+            headers=owner_hdr_2,
+        )
+        assert new_child.status_code == 201
+
+        # Admin can also rotate the sole owner key.
+        rot_2 = await client.post(f"/api/keys/{owner_id_2}/rotate", headers=admin_hdr)
+        assert rot_2.status_code == 200
+        rot_2_body = rot_2.json()
+        owner_hdr_3 = {"Authorization": f"Bearer {rot_2_body['api_key']}"}
+        assert rot_2_body["role"] == "owner"
+        assert rot_2_body["rotated_from_id"] == owner_id_2
+        assert (await client.get("/api/keys", headers=owner_hdr_2)).status_code == 401
+        assert (await client.get("/api/keys", headers=owner_hdr_3)).status_code == 200
+
+
+@pytest.mark.asyncio
 async def test_non_ascii_bearer_token_returns_401(cp_app: Any) -> None:
     transport = ASGITransport(app=cp_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:

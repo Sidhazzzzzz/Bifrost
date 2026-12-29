@@ -1,4 +1,4 @@
-from sqlalchemy import event
+from sqlalchemy import event, inspect, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -31,9 +31,36 @@ def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSessi
     return async_sessionmaker(engine, expire_on_commit=False)
 
 
+def _migrate_api_keys_role(sync_conn: object) -> None:
+    inspector = inspect(sync_conn)  # type: ignore[arg-type]
+    if not inspector.has_table("api_keys"):
+        return
+    cols = {col["name"] for col in inspector.get_columns("api_keys")}
+    if "role" in cols:
+        return
+    sync_conn.execute(  # type: ignore[attr-defined]
+        text("ALTER TABLE api_keys ADD COLUMN role VARCHAR(16) NOT NULL DEFAULT 'member'")
+    )
+    sync_conn.execute(  # type: ignore[attr-defined]
+        text(
+            "UPDATE api_keys SET role = 'owner' "
+            "WHERE id IN ("
+            "  SELECT id FROM ("
+            "    SELECT id, ROW_NUMBER() OVER ("
+            "      PARTITION BY tenant_id ORDER BY created_at ASC, id ASC"
+            "    ) AS rn "
+            "    FROM api_keys "
+            "    WHERE revoked_at IS NULL"
+            "  ) sub WHERE rn = 1"
+            ")"
+        )
+    )
+
+
 async def init_db(engine: AsyncEngine, *, sandbox_mode: bool = False) -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_migrate_api_keys_role)
 
     if sandbox_mode:
         session_factory = create_session_factory(engine)

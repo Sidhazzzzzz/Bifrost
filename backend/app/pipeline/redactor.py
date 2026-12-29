@@ -49,9 +49,13 @@ _SECRET_ASSIGN_RE = re.compile(
     r"[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9/+=_-]{20,256})[\"']?"
 )
 _PASSWORD_ASSIGN_RE = re.compile(
-    r"""(?i)\b(?:password|passwd)["']?\s*(?:=(?!=)|:)\s*(["'])([^"'\n]{1,256})\1"""
+    r"""(?i)\b(?:password|passwd)["']?\s*(?:=(?!=)|:)\s*"""
+    r"""(?:"([^"\n]{1,256})"|'([^'\n]{1,256})')"""
 )
-_ENV_PASSWORD_RE = re.compile(r"(?m)^[A-Z0-9_]*PASSWORD=([^\s#]{1,256})")
+_ENV_PASSWORD_RE = re.compile(
+    r"""(?m)^[ \t]*(?:export[ \t]+)?[A-Z0-9_]*PASSWORD="""
+    r"""(?!os\.|process\.|\$|getenv)([^\s#()"']{1,256})[ \t]*$"""
+)
 # Linear-time token scanner (excludes '/' so POSIX/URL paths are never matched or mangled).
 _HIGH_ENTROPY_TOKEN_RE = re.compile(r"[A-Za-z0-9+=_-]+")
 _UUID_RE = re.compile(
@@ -150,11 +154,12 @@ def redact_text(text: str) -> RedactionResult:
         return match.group(0)
 
     def _sub_password_assign(match: re.Match[str]) -> str:
-        secret = match.group(2)
+        group_idx = 1 if match.group(1) is not None else 2
+        secret = match.group(group_idx)
         if "REDACTED_" in secret:
             return match.group(0)
         _record("PASSWORD")
-        start, end = match.span(2)
+        start, end = match.span(group_idx)
         base = match.start(0)
         full = match.group(0)
         return f"{full[: start - base]}{REDACTED_PASSWORD}{full[end - base :]}"

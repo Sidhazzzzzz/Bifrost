@@ -204,7 +204,7 @@ export function App() {
             </button>
           </div>
           <div className="flex items-center gap-2">
-            {status && (
+            {status && route.tab !== "playground" && (
               <span
                 className={`inline-flex items-center gap-1 font-mono text-[10px] font-medium ${
                   status.sandbox_mode

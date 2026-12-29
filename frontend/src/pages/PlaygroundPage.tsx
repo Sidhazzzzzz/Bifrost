@@ -688,7 +688,7 @@ export function PlaygroundPage({
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
                     onClick={() => setSelectedId(msg.id)}
-                    className={`group -mx-3 flex cursor-pointer gap-3.5 rounded-xl border px-3 py-2.5 transition-colors ${
+                    className={`group flex cursor-pointer gap-3.5 rounded-xl border px-2.5 py-2.5 transition-colors sm:-mx-3 sm:px-3 ${
                       isSelected
                         ? "border-hairline bg-surface/70"
                         : "border-transparent hover:bg-surface/40"
@@ -890,6 +890,7 @@ export function PlaygroundPage({
                       }`}
                     >
                       <SlidersHorizontal className="h-3 w-3" />
+                      <span className="sm:hidden">{profile}</span>
                       <span className="hidden md:inline">Settings</span>
                       {hasSettingsDot && (
                         <span

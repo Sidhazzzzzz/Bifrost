@@ -175,6 +175,50 @@ async def create_key(
     return {**_serialize_key(api_key), "api_key": raw_key}
 
 
+@router.post("/keys/{key_id}/rotate")
+async def rotate_key(
+    key_id: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    async with _session_factory(request)() as session:
+        cp_auth = await resolve_control_plane_auth(request, authorization, session)
+        tenant_id = cp_auth.tenant_id
+        if tenant_id == SANDBOX_TENANT_ID and cp_auth.is_anonymous_sandbox:
+            raise HTTPException(
+                status_code=403,
+                detail="Sandbox keys are read-only. Create a private workspace or use a key.",
+            )
+        if not (cp_auth.is_admin or cp_auth.role == "owner"):
+            raise HTTPException(
+                status_code=403,
+                detail="Only owner or admin keys can rotate virtual keys.",
+            )
+        old_key = (
+            await session.execute(
+                select(ApiKey).where(ApiKey.id == key_id, ApiKey.tenant_id == tenant_id)
+            )
+        ).scalar_one_or_none()
+        if old_key is None:
+            raise HTTPException(status_code=404, detail="API key not found")
+        if old_key.revoked_at is not None:
+            raise HTTPException(status_code=400, detail="Cannot rotate a revoked API key.")
+        raw_key, key_prefix, key_hash = generate_virtual_key()
+        new_key = ApiKey(
+            tenant_id=tenant_id,
+            key_prefix=key_prefix,
+            key_hash=key_hash,
+            role=old_key.role,
+            rpm_limit=old_key.rpm_limit,
+            daily_budget_usd=old_key.daily_budget_usd,
+        )
+        old_key.revoked_at = datetime.now(UTC)
+        session.add(new_key)
+        await session.commit()
+        await session.refresh(new_key)
+    return {**_serialize_key(new_key), "api_key": raw_key, "rotated_from_id": old_key.id}
+
+
 @router.delete("/keys/{key_id}")
 async def revoke_key(
     key_id: str,

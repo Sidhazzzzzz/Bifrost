@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -100,14 +101,21 @@ def _headers(
     return h
 
 
-def _redact_json_strings(value: Any) -> tuple[Any, int, list[str]]:
+_SECRET_KEY_RE = re.compile(
+    r"(?i)(password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key|authorization)"
+)
+
+
+def _redact_json_strings(value: Any, *, _depth: int = 0) -> tuple[Any, int, list[str]]:
+    if _depth >= 32:
+        return value, 0, []
     if isinstance(value, str):
         res = redact_text(value)
         return res.redacted_text, res.count, res.tags
     if isinstance(value, list):
         total, tags, out = 0, [], []
         for item in value:
-            new_item, cnt, item_tags = _redact_json_strings(item)
+            new_item, cnt, item_tags = _redact_json_strings(item, _depth=_depth + 1)
             out.append(new_item)
             total += cnt
             tags.extend(t for t in item_tags if t not in tags)
@@ -115,10 +123,21 @@ def _redact_json_strings(value: Any) -> tuple[Any, int, list[str]]:
     if isinstance(value, dict):
         total, tags, out = 0, [], {}
         for k, v in value.items():
-            new_v, cnt, v_tags = _redact_json_strings(v)
-            out[k] = new_v
-            total += cnt
-            tags.extend(t for t in v_tags if t not in tags)
+            if (
+                _SECRET_KEY_RE.search(str(k))
+                and isinstance(v, str)
+                and v
+                and not v.startswith("[REDACTED_")
+            ):
+                out[k] = "[REDACTED_SECRET]"
+                total += 1
+                if "SECRET" not in tags:
+                    tags.append("SECRET")
+            else:
+                new_v, cnt, v_tags = _redact_json_strings(v, _depth=_depth + 1)
+                out[k] = new_v
+                total += cnt
+                tags.extend(t for t in v_tags if t not in tags)
         return out, total, tags
     return value, 0, []
 

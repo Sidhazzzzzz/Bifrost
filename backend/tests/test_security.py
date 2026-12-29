@@ -503,12 +503,13 @@ def test_redactor_linear_time_paths_and_new_secrets() -> None:
     assert "/var/lib/aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV/worker.py" in res_path.redacted_text
     assert res_path.count == 0
 
-    # Normal code with password identifiers must not be corrupted.
+    # Normal code with password identifiers and env indirections must not be corrupted.
     code_sample = (
         "def login(user: str, password: str):\n"
         '    password = request.form["password"]\n'
         "    if password==None:\n"
         "        return False\n"
+        'PASSWORD=os.getenv("DB_PASSWORD")\n'
     )
     res_code = redact_text(code_sample)
     assert res_code.redacted_text == code_sample
@@ -519,16 +520,22 @@ def test_redactor_linear_time_paths_and_new_secrets() -> None:
     pem_block = "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END RSA PRIVATE KEY-----"
     sample = (
         f"DB_PASSWORD=SuperSecret99\n"
+        f"export DB_PASSWORD=hunter2hunter2\n"
+        f'password = "it\'s-secret-99"\n'
         f"token={gh_pat} passwd='AnotherSecret' {pem_block}"
     )
     res = redact_text(sample)
     assert gh_pat not in res.redacted_text
     assert "SuperSecret99" not in res.redacted_text
+    assert "hunter2hunter2" not in res.redacted_text
+    assert "it's-secret-99" not in res.redacted_text
     assert "AnotherSecret" not in res.redacted_text
     assert "MIIEowIBAAK" not in res.redacted_text
     assert REDACTED_API_KEY in res.redacted_text
     assert REDACTED_PASSWORD in res.redacted_text
     assert "passwd='[REDACTED_PASSWORD]'" in res.redacted_text
+    assert 'password = "[REDACTED_PASSWORD]"' in res.redacted_text
+    assert "export DB_PASSWORD=[REDACTED_PASSWORD]" in res.redacted_text
     assert "DB_PASSWORD=[REDACTED_PASSWORD]" in res.redacted_text
     assert REDACTED_PRIVATE_KEY in res.redacted_text
     assert {"API_KEY", "PASSWORD", "PRIVATE_KEY"}.issubset(set(res.tags))
@@ -566,6 +573,146 @@ def test_redactor_linear_time_paths_and_new_secrets() -> None:
     assert parsed_args["token"] == REDACTED_API_KEY
     assert count == 2
     assert {"EMAIL", "API_KEY"}.issubset(set(tags))
+
+
+def test_redact_json_strings_secret_keys_and_depth_cap() -> None:
+    import json
+
+    from app.routes.proxy import _redact_json_strings
+
+    payload = {
+        "password": "hunter2hunter2",
+        "client_secret": "abcdefghij1234567890",
+        "order_id": 4111111111111111,
+    }
+    clean, count, tags = _redact_json_strings(payload)
+    assert clean["password"] == "[REDACTED_SECRET]"
+    assert clean["client_secret"] == "[REDACTED_SECRET]"
+    assert clean["order_id"] == 4111111111111111
+    assert isinstance(clean["order_id"], int)
+    assert count == 2
+    assert "SECRET" in tags
+
+    # Valid JSON round-trip via _redact_messages preserves integer type.
+    msgs = [
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "tc_secret",
+                    "type": "function",
+                    "function": {"name": "auth", "arguments": json.dumps(payload)},
+                }
+            ],
+        }
+    ]
+    redacted_msgs, msg_count, msg_tags = _redact_messages(msgs)
+    parsed = json.loads(redacted_msgs[0]["tool_calls"][0]["function"]["arguments"])
+    assert parsed == {
+        "password": "[REDACTED_SECRET]",
+        "client_secret": "[REDACTED_SECRET]",
+        "order_id": 4111111111111111,
+    }
+    assert isinstance(parsed["order_id"], int)
+    assert msg_count == 2
+    assert "SECRET" in msg_tags
+
+    # Deeply nested JSON (100 levels) must not raise RecursionError.
+    nested: dict[str, object] = {"leaf": "ok"}
+    for _ in range(100):
+        nested = {"a": nested}
+    out_nested, nested_count, nested_tags = _redact_json_strings(nested)
+    assert isinstance(out_nested, dict)
+    assert nested_count == 0
+    assert nested_tags == []
+
+
+async def test_legacy_api_keys_role_migration_promotes_oldest_active(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_schema.db"
+    db_url = f"sqlite+aiosqlite:///{db_path}"
+    engine = create_engine(db_url)
+    raw_old, prefix_old, hash_old = generate_virtual_key()
+    raw_new, prefix_new, hash_new = generate_virtual_key()
+
+    # Simulate an existing DB created before ApiKey.role existed.
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "CREATE TABLE tenants ("
+                "id VARCHAR(64) PRIMARY KEY, "
+                "name VARCHAR(128) NOT NULL, "
+                "daily_budget_usd FLOAT NOT NULL DEFAULT 5.0, "
+                "created_at DATETIME NOT NULL)"
+            )
+        )
+        await conn.execute(
+            text(
+                "CREATE TABLE api_keys ("
+                "id VARCHAR(64) PRIMARY KEY, "
+                "tenant_id VARCHAR(64) NOT NULL REFERENCES tenants(id) ON DELETE CASCADE, "
+                "key_prefix VARCHAR(32) NOT NULL, "
+                "key_hash VARCHAR(64) NOT NULL UNIQUE, "
+                "rpm_limit INTEGER NOT NULL DEFAULT 60, "
+                "daily_budget_usd FLOAT NOT NULL DEFAULT 5.0, "
+                "revoked_at DATETIME, "
+                "created_at DATETIME NOT NULL)"
+            )
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO tenants (id, name, daily_budget_usd, created_at) "
+                "VALUES ('t-legacy', 'Legacy Co', 5.0, '2026-01-01 00:00:00')"
+            )
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO api_keys "
+                "(id, tenant_id, key_prefix, key_hash, rpm_limit, daily_budget_usd, created_at) "
+                "VALUES (:id, 't-legacy', :prefix, :hash, 60, 5.0, :created_at)"
+            ),
+            [
+                {
+                    "id": "key-older",
+                    "prefix": prefix_old,
+                    "hash": hash_old,
+                    "created_at": "2026-01-01 01:00:00",
+                },
+                {
+                    "id": "key-newer",
+                    "prefix": prefix_new,
+                    "hash": hash_new,
+                    "created_at": "2026-01-02 01:00:00",
+                },
+            ],
+        )
+
+    await init_db(engine, sandbox_mode=True)
+    await engine.dispose()
+
+    # Boot app against migrated DB and confirm GET /api/keys returns 200 with roles populated.
+    cfg = Settings(_env_file=None, ENV="test", DATABASE_URL=db_url, SANDBOX_MODE=True)
+    app = create_app(cfg)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            resp = await client.get(
+                "/api/keys",
+                headers={"Authorization": f"Bearer {raw_old}"},
+            )
+            assert resp.status_code == 200
+            by_id = {row["id"]: row["role"] for row in resp.json()}
+            assert by_id == {"key-older": "owner", "key-newer": "member"}
+
+            # Confirm the newer member key cannot mint keys while the promoted owner can.
+            assert (
+                await client.post(
+                    "/api/keys",
+                    json={"rpm_limit": 10, "daily_budget_usd": 1.0},
+                    headers={"Authorization": f"Bearer {raw_new}"},
+                )
+            ).status_code == 403
 
 
 def test_redactor_long_jwt_full_scan_and_email_boundary() -> None:
