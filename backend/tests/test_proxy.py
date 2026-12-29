@@ -740,8 +740,11 @@ async def test_live_stream_read_error_settles_reservation_once() -> None:
             async for _ in wrapped:
                 pass
         assert reconcile_mock.await_count == 1
+        from app.pipeline.pricing import calculate_cost
+
+        expected_input_cost = calculate_cost("gpt-4o", 10, 0)
         assert reconcile_mock.await_args.args == (
-            ctx["redis"], "t-stream", "2026-12-28", 1.50, 0.0
+            ctx["redis"], "t-stream", "2026-12-28", 1.50, expected_input_cost
         )
 
         # Calling background task afterward must NOT double-settle.
@@ -755,6 +758,22 @@ async def test_live_stream_read_error_settles_reservation_once() -> None:
         )
         await bg()
         assert reconcile_mock.await_count == 1
+
+    # Zero input tokens on mid-stream abort keeps the full reservation (no refund to 0.0).
+    reconcile_zero = AsyncMock()
+    ctx_zero = {**ctx, "budget_reservation": ("2026-12-28", 1.50), "budget_settled": False}
+    metrics_zero = StreamMetrics(model_served="gpt-4o", input_tokens=0)
+    with patch("app.routes.proxy.reconcile_daily_budget", new=reconcile_zero):
+        wrapped_zero = _wrap_live_stream(
+            _failing_stream(), ctx_zero, status_code=200, metrics=metrics_zero
+        )
+        with pytest.raises(httpx.ReadError):
+            async for _ in wrapped_zero:
+                pass
+        assert reconcile_zero.await_count == 1
+        assert reconcile_zero.await_args.args == (
+            ctx_zero["redis"], "t-stream", "2026-12-28", 1.50, 1.50
+        )
 
 
 async def test_telemetry_uses_accounting_date(proxy_env: tuple) -> None:
@@ -846,4 +865,4 @@ async def test_sandbox_stream_disconnect_settles_reservation(proxy_env: tuple) -
                     pass
     assert reconcile_mock.await_count == 1
     assert reconcile_mock.await_args.args[1:4] == ("ws-sandbox-stream", "2026-12-29", 0.25)
-    assert reconcile_mock.await_args.args[4] == 0.0
+    assert 0.0 < reconcile_mock.await_args.args[4] < 0.25

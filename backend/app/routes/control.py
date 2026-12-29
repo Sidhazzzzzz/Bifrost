@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.db.models import ApiKey, Tenant, generate_virtual_key
 from app.db.session import SANDBOX_TENANT_ID
@@ -51,6 +51,7 @@ def _serialize_key(key: ApiKey) -> dict[str, Any]:
     return {
         "id": key.id,
         "key_prefix": key.key_prefix,
+        "role": key.role,
         "rpm_limit": key.rpm_limit,
         "daily_budget_usd": key.daily_budget_usd,
         "revoked_at": key.revoked_at.isoformat() if key.revoked_at else None,
@@ -91,6 +92,7 @@ async def create_workspace(
             tenant_id=tenant_id,
             key_prefix=key_prefix,
             key_hash=key_hash,
+            role="owner",
             rpm_limit=60,
             daily_budget_usd=tenant.daily_budget_usd,
         )
@@ -135,6 +137,11 @@ async def create_key(
                 status_code=403,
                 detail="Sandbox keys are read-only. Create a private workspace or use a key.",
             )
+        if not (cp_auth.is_admin or cp_auth.role == "owner"):
+            raise HTTPException(
+                status_code=403,
+                detail="Only owner or admin keys can create virtual keys.",
+            )
         tenant = await session.get(Tenant, tenant_id)
         if tenant is None:
             raise HTTPException(status_code=404, detail="Tenant not found")
@@ -158,6 +165,7 @@ async def create_key(
             tenant_id=tenant_id,
             key_prefix=key_prefix,
             key_hash=key_hash,
+            role="member",
             rpm_limit=body.rpm_limit,
             daily_budget_usd=body.daily_budget_usd,
         )
@@ -181,6 +189,11 @@ async def revoke_key(
                 status_code=403,
                 detail="Sandbox keys are read-only. Create a private workspace or use a key.",
             )
+        if not (cp_auth.is_admin or cp_auth.role == "owner"):
+            raise HTTPException(
+                status_code=403,
+                detail="Only owner or admin keys can revoke virtual keys.",
+            )
         api_key = (
             await session.execute(
                 select(ApiKey).where(ApiKey.id == key_id, ApiKey.tenant_id == tenant_id)
@@ -189,6 +202,25 @@ async def revoke_key(
         if api_key is None:
             raise HTTPException(status_code=404, detail="API key not found")
         if api_key.revoked_at is None:
+            if api_key.role == "owner":
+                active_owners = int(
+                    (
+                        await session.execute(
+                            select(func.count())
+                            .select_from(ApiKey)
+                            .where(
+                                ApiKey.tenant_id == tenant_id,
+                                ApiKey.role == "owner",
+                                ApiKey.revoked_at.is_(None),
+                            )
+                        )
+                    ).scalar_one()
+                )
+                if active_owners <= 1:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Cannot revoke the last active owner key.",
+                    )
             api_key.revoked_at = datetime.now(UTC)
             await session.commit()
             await session.refresh(api_key)

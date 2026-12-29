@@ -284,7 +284,7 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
       >
         <motion.div variants={staggerItem} className="px-5 py-4 lg:px-6">
           <div className="flex items-center justify-between text-[11px] text-ink-muted">
-            <span>Cost Reduction</span>
+            <span>{status?.sandbox_mode ? "Cost Reduction (Simulated)" : "Cost Reduction"}</span>
             <span className="font-mono text-[10px] text-ink-faint">{days}d</span>
           </div>
           <div className="metric-num mt-1.5 text-2xl font-semibold text-positive">
@@ -598,7 +598,7 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
                   <div className="mb-2 font-mono text-[10px] uppercase tracking-wider text-ink-faint">
                     Frontier Score Cutoffs
                   </div>
-                  <div className="grid grid-cols-4 divide-x divide-hairline border border-hairline bg-surface">
+                  <div className="grid grid-cols-2 divide-x divide-y divide-hairline border border-hairline bg-surface sm:grid-cols-4 sm:divide-y-0">
                     {Object.entries(meta.profile_thresholds).map(([profile, threshold]) => (
                       <div key={profile} className="px-2.5 py-2 text-center">
                         <div className="font-mono text-[10px] text-ink-faint">{profile}</div>

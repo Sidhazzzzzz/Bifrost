@@ -102,7 +102,7 @@ export function Select<T extends string = string>({
             exit={{ opacity: 0, y: placement === "top" ? -3 : 3, scale: 0.98 }}
             transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
             style={{ transformOrigin: placement === "top" ? "bottom left" : "top left" }}
-            className={`absolute left-0 z-40 overflow-hidden rounded-md border border-hairline-strong bg-surface p-1 shadow-lg shadow-black/15 dark:shadow-black/50 ${
+            className={`absolute left-0 z-40 max-w-[calc(100vw-2rem)] overflow-hidden rounded-md border border-hairline-strong bg-surface p-1 shadow-lg shadow-black/15 dark:shadow-black/50 ${
               placement === "top" ? "bottom-full mb-1.5" : "mt-1.5"
             } ${menuClassName}`}
           >

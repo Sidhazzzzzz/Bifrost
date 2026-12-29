@@ -262,47 +262,6 @@ export function PipelineXRay({
     },
     {
       index: 4,
-      name: "Token Compressor",
-      subtitle: blockedBeforePipeline
-        ? "Not reached"
-        : unknownFailure
-          ? "Telemetry unavailable"
-          : hasResponse
-            ? isCacheHit
-              ? "Short-circuited on cache hit"
-              : tokensSaved > 0
-                ? `${profile} pass · code safe`
-                : "No reducible filler found"
-            : profile === "aggressive"
-              ? "Aggressive filler pruning"
-              : "Safe · preserves code",
-      badge: blockedBeforePipeline
-        ? "Skipped"
-        : unknownFailure
-          ? "Unknown"
-          : hasResponse
-            ? isCacheHit
-              ? `${tokensSaved} saved`
-              : tokensSaved > 0
-                ? `-${tokensSaved} tok`
-                : "0 saved"
-            : streaming
-              ? "Ready"
-              : profile === "aggressive"
-                ? "Aggressive"
-                : "Safe",
-      tone: blockedBeforePipeline || unknownFailure
-        ? "neutral"
-        : hasResponse
-          ? tokensSaved > 0
-            ? "emerald"
-            : "neutral"
-          : streaming
-            ? "active"
-            : "armed",
-    },
-    {
-      index: 5,
       name: "ONNX Router",
       subtitle: blockedBeforePipeline
         ? "Not reached"
@@ -341,6 +300,47 @@ export function PipelineXRay({
             : streaming
               ? "active"
               : "armed",
+    },
+    {
+      index: 5,
+      name: "Token Compressor",
+      subtitle: blockedBeforePipeline
+        ? "Not reached"
+        : unknownFailure
+          ? "Telemetry unavailable"
+          : hasResponse
+            ? isCacheHit
+              ? "Short-circuited on cache hit"
+              : tokensSaved > 0
+                ? `${profile} pass · code safe`
+                : "No reducible filler found"
+            : profile === "aggressive"
+              ? "Aggressive filler pruning"
+              : "Safe · preserves code",
+      badge: blockedBeforePipeline
+        ? "Skipped"
+        : unknownFailure
+          ? "Unknown"
+          : hasResponse
+            ? isCacheHit
+              ? `${tokensSaved} saved`
+              : tokensSaved > 0
+                ? `-${tokensSaved} tok`
+                : "0 saved"
+            : streaming
+              ? "Ready"
+              : profile === "aggressive"
+                ? "Aggressive"
+                : "Safe",
+      tone: blockedBeforePipeline || unknownFailure
+        ? "neutral"
+        : hasResponse
+          ? tokensSaved > 0
+            ? "emerald"
+            : "neutral"
+          : streaming
+            ? "active"
+            : "armed",
     },
     {
       index: 6,
@@ -571,72 +571,74 @@ export function PipelineXRay({
       </section>
 
       {/* Collapsible Raw Headers Accordion */}
-      <section>
-        <button
-          type="button"
-          onClick={() => setHeadersOpen((v) => !v)}
-          aria-expanded={headersOpen}
-          className="flex w-full items-center justify-between px-5 py-3 text-left transition-colors hover:bg-subtle/60 focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-hairline-strong"
-        >
-          <span className="font-mono text-[11px] font-medium text-ink-muted">
-            Raw X-Bifrost-* Headers ({rawEntries.length})
-          </span>
-          <ChevronDown
-            className={`h-3.5 w-3.5 text-ink-faint transition-transform duration-150 ${
-              headersOpen ? "rotate-180 text-ink" : ""
-            }`}
-          />
-        </button>
+      {hasResponse && (
+        <section>
+          <button
+            type="button"
+            onClick={() => setHeadersOpen((v) => !v)}
+            aria-expanded={headersOpen}
+            className="flex w-full items-center justify-between px-5 py-3 text-left transition-colors hover:bg-subtle/60 focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-hairline-strong"
+          >
+            <span className="font-mono text-[11px] font-medium text-ink-muted">
+              Raw X-Bifrost-* Headers ({rawEntries.length})
+            </span>
+            <ChevronDown
+              className={`h-3.5 w-3.5 text-ink-faint transition-transform duration-150 ${
+                headersOpen ? "rotate-180 text-ink" : ""
+              }`}
+            />
+          </button>
 
-        <AnimatePresence initial={false}>
-          {headersOpen && (
-            <motion.div
-              initial={{ height: 0, opacity: 0 }}
-              animate={{ height: "auto", opacity: 1 }}
-              exit={{ height: 0, opacity: 0 }}
-              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-              className="overflow-hidden border-t border-hairline"
-            >
-              <div className="flex items-center justify-end border-b border-hairline bg-canvas/50 px-5 py-1.5">
-                <button
-                  type="button"
-                  onClick={() => void handleCopyJson()}
-                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[10px] font-medium text-ink-muted transition-colors hover:bg-subtle hover:text-ink focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
-                >
-                  {copiedJson ? (
-                    <>
-                      <Check className="h-3 w-3 text-positive" />
-                      Copied JSON
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3 w-3" />
-                      Copy JSON
-                    </>
-                  )}
-                </button>
-              </div>
-              <div className="divide-y divide-hairline px-5 py-1">
-                {rawEntries.map(([label, value]) => (
-                  <div
-                    key={label}
-                    className="flex items-center justify-between gap-3 py-1.5 font-mono text-[10.5px]"
+          <AnimatePresence initial={false}>
+            {headersOpen && (
+              <motion.div
+                initial={{ height: 0, opacity: 0 }}
+                animate={{ height: "auto", opacity: 1 }}
+                exit={{ height: 0, opacity: 0 }}
+                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                className="overflow-hidden border-t border-hairline"
+              >
+                <div className="flex items-center justify-end border-b border-hairline bg-canvas/50 px-5 py-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyJson()}
+                    className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[10px] font-medium text-ink-muted transition-colors hover:bg-subtle hover:text-ink focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
                   >
-                    <span className="truncate text-ink-faint">{label}</span>
-                    <span
-                      className={`shrink-0 tabular-nums ${
-                        value ? "text-ink" : "text-ink-faint/60"
-                      }`}
+                    {copiedJson ? (
+                      <>
+                        <Check className="h-3 w-3 text-positive" />
+                        Copied JSON
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        Copy JSON
+                      </>
+                    )}
+                  </button>
+                </div>
+                <div className="divide-y divide-hairline px-5 py-1">
+                  {rawEntries.map(([label, value]) => (
+                    <div
+                      key={label}
+                      className="flex items-center justify-between gap-3 py-1.5 font-mono text-[10.5px]"
                     >
-                      {value ?? "null"}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
-      </section>
+                      <span className="truncate text-ink-faint">{label}</span>
+                      <span
+                        className={`shrink-0 tabular-nums ${
+                          value ? "text-ink" : "text-ink-faint/60"
+                        }`}
+                      >
+                        {value ?? "null"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </section>
+      )}
     </motion.div>
   );
 }

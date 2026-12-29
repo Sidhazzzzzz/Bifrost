@@ -109,6 +109,7 @@ class AuthContext:
     rpm_limit: int
     daily_budget_usd: float
     is_sandbox: bool = False
+    role: str = "member"
 
 
 @dataclass(frozen=True)
@@ -118,6 +119,7 @@ class ControlPlaneAuth:
     is_anonymous_sandbox: bool = False
     rpm_limit: int | None = None
     daily_budget_usd: float | None = None
+    role: str = "member"
 
 
 def extract_client_ip(request: Request) -> str:
@@ -290,6 +292,7 @@ async def authenticate_api_key(
         rpm_limit=api_key.rpm_limit,
         daily_budget_usd=effective_budget,
         is_sandbox=False,
+        role=api_key.role,
     )
 
 
@@ -306,12 +309,13 @@ async def resolve_control_plane_auth(
         parts = authorization.strip().split(" ", 1)
         if len(parts) == 2 and parts[0].lower() == "bearer":
             token = parts[1].strip()
-            if secrets.compare_digest(token, admin_key):
+            if secrets.compare_digest(token.encode("utf-8"), admin_key.encode("utf-8")):
                 requested_tenant = (request.headers.get("X-Tenant-Id") or "").strip()
                 return ControlPlaneAuth(
                     tenant_id=requested_tenant or SANDBOX_TENANT_ID,
                     is_admin=True,
                     is_anonymous_sandbox=False,
+                    role="owner",
                 )
 
     if authorization and authorization.strip():
@@ -326,6 +330,7 @@ async def resolve_control_plane_auth(
             is_anonymous_sandbox=auth.is_sandbox,
             rpm_limit=auth.rpm_limit,
             daily_budget_usd=auth.daily_budget_usd,
+            role=auth.role,
         )
 
     if cfg.SANDBOX_MODE:

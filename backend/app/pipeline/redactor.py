@@ -16,7 +16,7 @@ MAX_ENTROPY_TOKEN_LEN = 256
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----")
 _JWT_RE = re.compile(
-    r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
 )
 _API_KEY_RE = re.compile(
     r"\b(?:"
@@ -49,9 +49,9 @@ _SECRET_ASSIGN_RE = re.compile(
     r"[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9/+=_-]{20,256})[\"']?"
 )
 _PASSWORD_ASSIGN_RE = re.compile(
-    r"(?i)\b(?:password|passwd)"
-    r"[\"']?\s*[:=]\s*[\"']?([^\s\"',;]{1,256})[\"']?"
+    r"""(?i)\b(?:password|passwd)["']?\s*(?:=(?!=)|:)\s*(["'])([^"'\n]{1,256})\1"""
 )
+_ENV_PASSWORD_RE = re.compile(r"(?m)^[A-Z0-9_]*PASSWORD=([^\s#]{1,256})")
 # Linear-time token scanner (excludes '/' so POSIX/URL paths are never matched or mangled).
 _HIGH_ENTROPY_TOKEN_RE = re.compile(r"[A-Za-z0-9+=_-]+")
 _UUID_RE = re.compile(
@@ -150,6 +150,16 @@ def redact_text(text: str) -> RedactionResult:
         return match.group(0)
 
     def _sub_password_assign(match: re.Match[str]) -> str:
+        secret = match.group(2)
+        if "REDACTED_" in secret:
+            return match.group(0)
+        _record("PASSWORD")
+        start, end = match.span(2)
+        base = match.start(0)
+        full = match.group(0)
+        return f"{full[: start - base]}{REDACTED_PASSWORD}{full[end - base :]}"
+
+    def _sub_env_password(match: re.Match[str]) -> str:
         secret = match.group(1)
         if "REDACTED_" in secret:
             return match.group(0)
@@ -195,6 +205,7 @@ def redact_text(text: str) -> RedactionResult:
     result = _sub_fixed(_PHONE_RE, REDACTED_PHONE, "PHONE", result)
     result = _SECRET_ASSIGN_RE.sub(_sub_secret_assign, result)
     result = _PASSWORD_ASSIGN_RE.sub(_sub_password_assign, result)
+    result = _ENV_PASSWORD_RE.sub(_sub_env_password, result)
     result = _sub_high_entropy(result)
 
     return RedactionResult(redacted_text=result, count=count, tags=tags)

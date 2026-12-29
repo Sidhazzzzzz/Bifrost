@@ -222,6 +222,8 @@ export function PlaygroundPage({
   const abortRef = useRef<AbortController | null>(null);
   const settingsRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const shouldAutoScrollRef = useRef<boolean>(true);
   const threadEndRef = useRef<HTMLDivElement | null>(null);
   const lastResetRef = useRef<number>(resetSignal);
 
@@ -289,8 +291,9 @@ export function PlaygroundPage({
     }
   }, [input, isActive]);
 
-  // Keep thread scrolled to latest token
+  // Keep thread scrolled to latest token only when user is already near the bottom
   useEffect(() => {
+    if (!shouldAutoScrollRef.current) return;
     threadEndRef.current?.scrollIntoView({ behavior: running ? "auto" : "smooth", block: "end" });
   }, [messages, running]);
 
@@ -320,6 +323,7 @@ export function PlaygroundPage({
   ) => {
     const text = rawText.trim();
     if (!text || running) return;
+    shouldAutoScrollRef.current = true;
 
     const effectiveProfile = overrideProfile ?? profile;
     if (overrideProfile) onProfileChange(overrideProfile);
@@ -483,7 +487,7 @@ export function PlaygroundPage({
   };
 
   return (
-    <div className="flex h-[calc(100vh-3rem)] overflow-hidden lg:h-screen">
+    <div className="flex h-[calc(100dvh-3rem)] overflow-hidden lg:h-dvh">
       {/* Main Chat Column */}
       <div className="flex min-w-0 flex-1 flex-col bg-canvas">
         {/* Clean Single-Row 48px Top Bar */}
@@ -559,7 +563,14 @@ export function PlaygroundPage({
         </header>
 
         {/* Scrollable Conversation Thread */}
-        <div className="flex-1 overflow-y-auto">
+        <div
+          ref={scrollContainerRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            shouldAutoScrollRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 120;
+          }}
+          className="flex-1 overflow-y-auto"
+        >
           {messages.length === 0 ? (
             <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col items-center justify-center px-4 py-10 sm:px-6">
               <BifrostMark className="h-10 w-10" />
@@ -764,7 +775,7 @@ export function PlaygroundPage({
         </div>
 
         {/* Composer-First Docked Bottom Box */}
-        <div className="shrink-0 bg-gradient-to-t from-canvas via-canvas to-canvas/85 px-4 pb-4 pt-2 sm:px-6">
+        <div className="shrink-0 bg-gradient-to-t from-canvas via-canvas to-canvas/85 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-2 sm:px-6">
           <div className="mx-auto w-full max-w-3xl">
             <div className="rounded-2xl border border-hairline bg-surface shadow-sm transition-all duration-150 focus-within:border-hairline-strong focus-within:ring-1 focus-within:ring-hairline-strong/60">
               <textarea

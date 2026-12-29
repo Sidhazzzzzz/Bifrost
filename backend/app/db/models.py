@@ -57,6 +57,7 @@ class ApiKey(Base):
     key_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     rpm_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
     daily_budget_usd: Mapped[float] = mapped_column(Float, nullable=False, default=5.0)
+    role: Mapped[str] = mapped_column(String(16), nullable=False, default="member")
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow

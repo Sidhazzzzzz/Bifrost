@@ -59,28 +59,30 @@
   }
 }
 
-.metric-num {
-  @apply font-mono tabular-nums tracking-tight;
-}
+@layer components {
+  .metric-num {
+    @apply font-mono tabular-nums tracking-tight;
+  }
 
-.surface-panel {
-  @apply border border-hairline bg-surface;
-}
+  .surface-panel {
+    @apply border border-hairline bg-surface;
+  }
 
-.input-field {
-  @apply rounded-md border border-hairline bg-canvas px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-faint outline-none transition-colors focus:border-hairline-strong;
-}
+  .input-field {
+    @apply rounded-md border border-hairline bg-canvas px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-faint outline-none transition-colors focus:border-hairline-strong;
+  }
 
-.btn-primary {
-  @apply inline-flex items-center justify-center gap-1.5 rounded-md bg-action px-3 py-1.5 text-xs font-medium text-action-ink shadow-sm transition-all duration-150 hover:bg-action-hover hover:shadow disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none;
-}
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md bg-action px-3 py-1.5 text-xs font-medium text-action-ink shadow-sm transition-all duration-150 hover:bg-action-hover hover:shadow disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none;
+  }
 
-.btn-secondary {
-  @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-hairline bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-muted transition-colors duration-150 hover:border-hairline-strong hover:bg-subtle hover:text-ink disabled:cursor-not-allowed disabled:opacity-40;
-}
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-hairline bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-muted transition-colors duration-150 hover:border-hairline-strong hover:bg-subtle hover:text-ink disabled:cursor-not-allowed disabled:opacity-40;
+  }
 
-.kbd-cap {
-  @apply inline-flex h-[18px] min-w-[18px] items-center justify-center rounded border border-hairline-strong bg-subtle px-1 font-mono text-[10px] leading-none text-ink-muted;
+  .kbd-cap {
+    @apply inline-flex h-[18px] min-w-[18px] items-center justify-center rounded border border-hairline-strong bg-subtle px-1 font-mono text-[10px] leading-none text-ink-muted;
+  }
 }
 
 /* View Transition radial theme reveal */

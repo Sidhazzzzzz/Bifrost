@@ -684,3 +684,65 @@ async def test_requests_server_side_search(cp_app: Any) -> None:
         # Bounds query length at 120 chars.
         too_long = await client.get(f"/api/requests?q={'a' * 121}")
         assert too_long.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_key_roles_owner_vs_member_and_last_owner_protection(cp_app: Any) -> None:
+    transport = ASGITransport(app=cp_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        ws = (await client.post("/api/workspaces", json={"name": "RBAC WS"})).json()
+        owner_hdr = {"Authorization": f"Bearer {ws['api_key']}"}
+        admin_hdr = {
+            "Authorization": "Bearer adm_secret_test_key",
+            "X-Tenant-Id": ws["tenant_id"],
+        }
+
+        keys_initial = (await client.get("/api/keys", headers=owner_hdr)).json()
+        assert len(keys_initial) == 1
+        owner_key_id = keys_initial[0]["id"]
+        assert keys_initial[0]["role"] == "owner"
+
+        # Owner cannot revoke the last active owner key (nor can admin).
+        last_owner_self = await client.delete(f"/api/keys/{owner_key_id}", headers=owner_hdr)
+        assert last_owner_self.status_code == 400
+        last_owner_admin = await client.delete(f"/api/keys/{owner_key_id}", headers=admin_hdr)
+        assert last_owner_admin.status_code == 400
+
+        # Owner mints a child key -> defaults to role="member".
+        child = await client.post(
+            "/api/keys",
+            json={"rpm_limit": 30, "daily_budget_usd": 2.0},
+            headers=owner_hdr,
+        )
+        assert child.status_code == 201
+        child_data = child.json()
+        assert child_data["role"] == "member"
+        member_hdr = {"Authorization": f"Bearer {child_data['api_key']}"}
+
+        # Member cannot mint new keys or revoke the owner key.
+        assert (
+            await client.post(
+                "/api/keys",
+                json={"rpm_limit": 10, "daily_budget_usd": 1.0},
+                headers=member_hdr,
+            )
+        ).status_code == 403
+        assert (
+            await client.delete(f"/api/keys/{owner_key_id}", headers=member_hdr)
+        ).status_code == 403
+
+        # Owner can revoke the member key.
+        revoked = await client.delete(f"/api/keys/{child_data['id']}", headers=owner_hdr)
+        assert revoked.status_code == 200
+        assert revoked.json()["revoked_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_non_ascii_bearer_token_returns_401(cp_app: Any) -> None:
+    transport = ASGITransport(app=cp_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get(
+            "/api/system/status",
+            headers={"Authorization": "Bearer caf\u00e9".encode()},
+        )
+        assert resp.status_code == 401

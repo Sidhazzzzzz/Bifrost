@@ -299,7 +299,7 @@ function SidebarContent({
               </div>
               <div>
                 <dt className="text-ink-faint">L2 Cache</dt>
-                <dd className="tabular-nums text-ink">{status.cache_entries_in_memory} RAM</dd>
+                <dd className="tabular-nums text-ink">{status.cache_entries_in_memory} entries</dd>
               </div>
             </dl>
           ) : (

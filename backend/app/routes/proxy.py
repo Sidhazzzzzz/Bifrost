@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -99,6 +100,29 @@ def _headers(
     return h
 
 
+def _redact_json_strings(value: Any) -> tuple[Any, int, list[str]]:
+    if isinstance(value, str):
+        res = redact_text(value)
+        return res.redacted_text, res.count, res.tags
+    if isinstance(value, list):
+        total, tags, out = 0, [], []
+        for item in value:
+            new_item, cnt, item_tags = _redact_json_strings(item)
+            out.append(new_item)
+            total += cnt
+            tags.extend(t for t in item_tags if t not in tags)
+        return out, total, tags
+    if isinstance(value, dict):
+        total, tags, out = 0, [], {}
+        for k, v in value.items():
+            new_v, cnt, v_tags = _redact_json_strings(v)
+            out[k] = new_v
+            total += cnt
+            tags.extend(t for t in v_tags if t not in tags)
+        return out, total, tags
+    return value, 0, []
+
+
 def _redact_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int, list[str]]:
     out: list[dict[str, Any]] = []
     total, tags = 0, []
@@ -131,10 +155,24 @@ def _redact_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any
                     fn = tc["function"]
                     args = fn.get("arguments")
                     if isinstance(args, str):
-                        res = redact_text(args)
-                        total += res.count
-                        tags.extend(t for t in res.tags if t not in tags)
-                        new_tcs.append({**tc, "function": {**fn, "arguments": res.redacted_text}})
+                        try:
+                            parsed_args = json.loads(args)
+                        except (ValueError, TypeError):
+                            parsed_args = None
+                        if isinstance(parsed_args, (dict, list)):
+                            clean_args, arg_cnt, arg_tags = _redact_json_strings(parsed_args)
+                            total += arg_cnt
+                            tags.extend(t for t in arg_tags if t not in tags)
+                            new_tcs.append(
+                                {**tc, "function": {**fn, "arguments": json.dumps(clean_args)}}
+                            )
+                        else:
+                            res = redact_text(args)
+                            total += res.count
+                            tags.extend(t for t in res.tags if t not in tags)
+                            new_tcs.append(
+                                {**tc, "function": {**fn, "arguments": res.redacted_text}}
+                            )
                         continue
                 new_tcs.append(tc)
             msg["tool_calls"] = new_tcs
@@ -190,13 +228,23 @@ def _claim_budget_reservation(ctx: dict[str, Any]) -> tuple[str, float] | None:
 
 
 async def _settle_budget(
-    ctx: dict[str, Any], *, status_code: int, stream_completed: bool, cost_actual: float
+    ctx: dict[str, Any],
+    *,
+    status_code: int,
+    stream_completed: bool,
+    cost_actual: float,
+    input_tokens: int | None = None,
 ) -> None:
     reservation = _claim_budget_reservation(ctx)
     if reservation is None:
         return
     res_date, res_amount = reservation
-    settled = 0.0 if (status_code >= 400 or not stream_completed) else cost_actual
+    if status_code >= 400:
+        settled = 0.0
+    elif not stream_completed:
+        settled = res_amount if input_tokens == 0 else cost_actual
+    else:
+        settled = cost_actual
     task = asyncio.create_task(
         reconcile_daily_budget(ctx.get("redis"), ctx["tenant_id"], res_date, res_amount, settled)
     )
@@ -224,8 +272,16 @@ def _wrap_live_stream(
                 await inner.aclose()
             except Exception:
                 pass
-            if status_code >= 400 or not metrics.completed:
+            if status_code >= 400:
                 cost_actual = 0.0
+            elif not metrics.completed:
+                cost_actual = (
+                    calculate_cost(
+                        metrics.model_served, metrics.input_tokens, metrics.output_tokens
+                    )
+                    if metrics.input_tokens > 0
+                    else 0.0
+                )
             else:
                 _, cost_actual = calculate_costs(
                     ctx["model_requested"],
@@ -239,6 +295,7 @@ def _wrap_live_stream(
                 status_code=status_code,
                 stream_completed=metrics.completed,
                 cost_actual=cost_actual,
+                input_tokens=metrics.input_tokens,
             )
 
     return _gen()

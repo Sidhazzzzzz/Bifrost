@@ -582,7 +582,7 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
                       return (
                         <div
                           key={stage.key}
-                          className="grid grid-cols-[96px_1fr_98px] items-center gap-2.5"
+                          className="grid grid-cols-[76px_1fr_78px] items-center gap-2.5 sm:grid-cols-[96px_1fr_98px]"
                         >
                           <span className="font-mono text-[11px] text-ink-muted">{stage.label}</span>
                           <div className="relative h-3 rounded-sm bg-subtle">

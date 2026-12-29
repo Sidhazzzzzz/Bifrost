@@ -480,12 +480,18 @@ async def test_cors_uses_explicit_methods_and_headers() -> None:
 
 
 def test_redactor_linear_time_paths_and_new_secrets() -> None:
-    # (a) No quadratic backtracking on alternating word/delimiter input.
+    # (a) No quadratic backtracking on alternating word/delimiter or adversarial -eyJ input.
     start = time.perf_counter()
     res_perf = redact_text("a-" * 20000)
     elapsed_ms = (time.perf_counter() - start) * 1000
     assert elapsed_ms < 100.0
     assert res_perf.count == 0
+
+    start = time.perf_counter()
+    res_jwt_perf = redact_text("-eyJ" * 25000)
+    jwt_elapsed_ms = (time.perf_counter() - start) * 1000
+    assert jwt_elapsed_ms < 100.0
+    assert res_jwt_perf.count == 0
 
     # Normal file paths must not be mangled by high-entropy detection.
     path_sample = (
@@ -497,10 +503,24 @@ def test_redactor_linear_time_paths_and_new_secrets() -> None:
     assert "/var/lib/aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV/worker.py" in res_path.redacted_text
     assert res_path.count == 0
 
-    # New secret detectors: GitHub PAT, password/passwd assignments, PEM private key.
+    # Normal code with password identifiers must not be corrupted.
+    code_sample = (
+        "def login(user: str, password: str):\n"
+        '    password = request.form["password"]\n'
+        "    if password==None:\n"
+        "        return False\n"
+    )
+    res_code = redact_text(code_sample)
+    assert res_code.redacted_text == code_sample
+    assert res_code.count == 0
+
+    # New secret detectors: GitHub PAT, quoted password/passwd, anchored .env PASSWORD, PEM key.
     gh_pat = "ghp_" + ("aB1cD2eF3gH4" * 3)
     pem_block = "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END RSA PRIVATE KEY-----"
-    sample = f"token={gh_pat} password=SuperSecret99 passwd='AnotherSecret' {pem_block}"
+    sample = (
+        f"DB_PASSWORD=SuperSecret99\n"
+        f"token={gh_pat} passwd='AnotherSecret' {pem_block}"
+    )
     res = redact_text(sample)
     assert gh_pat not in res.redacted_text
     assert "SuperSecret99" not in res.redacted_text
@@ -508,10 +528,14 @@ def test_redactor_linear_time_paths_and_new_secrets() -> None:
     assert "MIIEowIBAAK" not in res.redacted_text
     assert REDACTED_API_KEY in res.redacted_text
     assert REDACTED_PASSWORD in res.redacted_text
+    assert "passwd='[REDACTED_PASSWORD]'" in res.redacted_text
+    assert "DB_PASSWORD=[REDACTED_PASSWORD]" in res.redacted_text
     assert REDACTED_PRIVATE_KEY in res.redacted_text
     assert {"API_KEY", "PASSWORD", "PRIVATE_KEY"}.issubset(set(res.tags))
 
-    # tool_calls function arguments must also be redacted.
+    # tool_calls JSON arguments preserve numeric fields as valid JSON while redacting strings.
+    import json
+
     messages = [
         {
             "role": "assistant",
@@ -522,7 +546,10 @@ def test_redactor_linear_time_paths_and_new_secrets() -> None:
                     "type": "function",
                     "function": {
                         "name": "send_email",
-                        "arguments": f'{{"to":"alice@example.com","token":"{gh_pat}"}}',
+                        "arguments": (
+                            f'{{"order_id":4111111111111111,'
+                            f'"to":"alice@example.com","token":"{gh_pat}"}}'
+                        ),
                     },
                 }
             ],
@@ -530,8 +557,13 @@ def test_redactor_linear_time_paths_and_new_secrets() -> None:
     ]
     redacted, count, tags = _redact_messages(messages)
     fn_args = redacted[0]["tool_calls"][0]["function"]["arguments"]
+    parsed_args = json.loads(fn_args)
+    assert parsed_args["order_id"] == 4111111111111111
+    assert isinstance(parsed_args["order_id"], int)
     assert "alice@example.com" not in fn_args
     assert gh_pat not in fn_args
+    assert parsed_args["to"] == REDACTED_EMAIL
+    assert parsed_args["token"] == REDACTED_API_KEY
     assert count == 2
     assert {"EMAIL", "API_KEY"}.issubset(set(tags))
 
