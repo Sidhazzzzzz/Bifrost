@@ -345,7 +345,9 @@ async def test_daily_budget_cap_enforced(db_session: AsyncSession) -> None:
         )
     )
     await db_session.commit()
-    await check_daily_budget(db_session, auth, now=now)
+    spent, snap_date = await check_daily_budget(db_session, auth, now=now)
+    assert spent == pytest.approx(0.5)
+    assert snap_date == "2026-12-28"
 
     # At budget cap -> 429 with Retry-After and budget message.
     usage = await db_session.get(DailyUsage, (tenant.id, "2026-12-28"))
@@ -382,7 +384,9 @@ async def test_sandbox_ignores_daily_budget_cap(db_session: AsyncSession) -> Non
     )
     await db_session.commit()
     # Simulated sandbox spend exceeding $5.00 must never return 429.
-    await check_daily_budget(db_session, sandbox_auth, now=now)
+    spent, snap_date = await check_daily_budget(db_session, sandbox_auth, now=now)
+    assert spent == 0.0
+    assert snap_date == "2026-12-28"
 
 
 async def test_security_headers_and_csp_skip_docs() -> None:
@@ -532,6 +536,34 @@ def test_redactor_linear_time_paths_and_new_secrets() -> None:
     assert {"EMAIL", "API_KEY"}.issubset(set(tags))
 
 
+def test_redactor_long_jwt_full_scan_and_email_boundary() -> None:
+    # Long JWT segments (>512 / >1024 chars) must still be fully redacted.
+    long_jwt = f"eyJ{'a' * 600}.eyJ{'b' * 1500}.{'c' * 700}"
+    res_jwt = redact_text(f"token {long_jwt} end")
+    assert long_jwt not in res_jwt.redacted_text
+    assert REDACTED_JWT in res_jwt.redacted_text
+    assert res_jwt.tags == ["JWT"]
+
+    # Secret placed beyond the old 100 KB cap must be redacted (no unscanned tail).
+    gh_pat = "ghp_" + ("xY9zW8vU7tS6" * 3)
+    huge_text = ("safe filler text\n" * 7000) + f" leak={gh_pat}"
+    assert len(huge_text) > 100_000
+    res_huge = redact_text(huge_text)
+    assert gh_pat not in res_huge.redacted_text
+    assert REDACTED_API_KEY in res_huge.redacted_text
+
+    # Repeated unclosed PEM headers must stay linear-time.
+    start = time.perf_counter()
+    res_pem = redact_text("-----BEGIN RSA PRIVATE KEY----- " * 5000)
+    assert (time.perf_counter() - start) * 1000 < 200.0
+    assert res_pem.count == 5000
+
+    # Trailing sentence punctuation after an email is preserved; multi-part TLDs stay intact.
+    res_email = redact_text("Contact alice@example.com. Or bob@example.com.au, thanks.")
+    assert res_email.redacted_text == f"Contact {REDACTED_EMAIL}. Or {REDACTED_EMAIL}, thanks."
+    assert res_email.count == 2
+
+
 async def test_anonymous_sandbox_rate_limit_scoped_by_ip() -> None:
     seen_keys: list[str] = []
 
@@ -583,36 +615,52 @@ async def test_effective_budget_cap_and_atomic_redis_reservation(
     expiries: dict[str, int] = {}
 
     class _BudgetRedis:
-        async def set(
-            self, key: str, value: str, ex: int | None = None, nx: bool = False
-        ) -> bool:
-            if nx and key in store:
-                return False
-            store[key] = float(value)
-            if ex is not None:
-                expiries[key] = ex
-            return True
-
-        async def incrbyfloat(self, key: str, amount: float) -> float:
-            store[key] = store.get(key, 0.0) + amount
-            return store[key]
-
-        async def expire(self, key: str, seconds: int) -> bool:
-            expiries[key] = seconds
-            return True
+        async def eval(self, script: str, _numkeys: int, key: str, *args: object) -> list:
+            if "EXISTS" in script:
+                delta = float(args[0])
+                ttl = int(args[1])
+                if key not in store:
+                    return [0, "0"]
+                updated = store[key] + delta
+                if updated < 0:
+                    store[key] = 0.0
+                    expiries[key] = ttl
+                    return [1, "0"]
+                store[key] = updated
+                expiries[key] = ttl
+                return [1, str(updated)]
+            # Reserve script
+            db_spent = float(args[0])
+            est = float(args[1])
+            cap = float(args[2])
+            ttl = int(args[3])
+            if db_spent > 0 and key not in store:
+                store[key] = db_spent
+                expiries[key] = ttl
+            current = store.get(key, 0.0)
+            if current + est > cap + 1e-9:
+                return [0, str(current)]
+            updated = current + est
+            store[key] = updated
+            expiries[key] = ttl
+            return [1, str(updated)]
 
     fake_redis = _BudgetRedis()
     now = datetime(2026, 12, 28, 12, 0, 0, tzinfo=UTC)
     key = f"bf:budget:{tenant.id}:2026-12-28"
 
-    res = await reserve_daily_budget(fake_redis, auth, 1.25, db_spent_usd=0.50, now=now)
+    res = await reserve_daily_budget(
+        fake_redis, auth, 1.25, db_spent_usd=0.50, snapshot_date="2026-12-28", now=now
+    )
     assert res == ("2026-12-28", 1.25)
     assert store[key] == pytest.approx(1.75)
     assert expiries[key] == BUDGET_TTL_SECONDS
 
-    # Second concurrent request exceeding 2.00 must raise 429 and roll back.
+    # Second concurrent request exceeding 2.00 must raise 429 without modifying counter.
     with pytest.raises(HTTPException) as exc:
-        await reserve_daily_budget(fake_redis, auth, 0.50, db_spent_usd=0.50, now=now)
+        await reserve_daily_budget(
+            fake_redis, auth, 0.50, db_spent_usd=0.50, snapshot_date="2026-12-28", now=now
+        )
     assert exc.value.status_code == 429
     assert store[key] == pytest.approx(1.75)
 
@@ -627,9 +675,42 @@ async def test_effective_budget_cap_and_atomic_redis_reservation(
     await reconcile_daily_budget(fake_redis, tenant.id, r2[0], r2[1], 0.0)
     assert store[key] == pytest.approx(0.75)
 
+    # Reconcile clamps at >= 0 and ignores missing keys (no bogus negative/partial counter).
+    await reconcile_daily_budget(fake_redis, tenant.id, "2026-12-28", 5.00, 0.0)
+    assert store[key] == pytest.approx(0.0)
+    await reconcile_daily_budget(fake_redis, tenant.id, "2026-12-27", 1.00, 0.25)
+    assert f"bf:budget:{tenant.id}:2026-12-27" not in store
+
+    # UTC midnight boundary: snapshot_date != today re-reads DB spend for the new date.
+    next_day = datetime(2026, 12, 29, 0, 0, 1, tzinfo=UTC)
+    db_session.add(
+        DailyUsage(
+            tenant_id=tenant.id,
+            date="2026-12-29",
+            requests=1,
+            cache_hits=0,
+            tokens_saved=0,
+            cost_saved_usd=0.0,
+            cost_spent_usd=0.40,
+        )
+    )
+    await db_session.commit()
+    session_factory = async_sessionmaker(db_session.bind, expire_on_commit=False)
+    r_next = await reserve_daily_budget(
+        fake_redis,
+        auth,
+        0.30,
+        db_spent_usd=1.90,  # stale spend from 2026-12-28
+        snapshot_date="2026-12-28",
+        session_factory=session_factory,
+        now=next_day,
+    )
+    assert r_next == ("2026-12-29", 0.30)
+    assert store[f"bf:budget:{tenant.id}:2026-12-29"] == pytest.approx(0.70)
+
     # Redis unreachable fails open cleanly.
     down = AsyncMock()
-    down.incrbyfloat.side_effect = ConnectionError("redis down")
+    down.eval.side_effect = ConnectionError("redis down")
     assert await reserve_daily_budget(down, auth, 0.50, now=now) is None
     assert await reserve_daily_budget(None, auth, 0.50, now=now) is None
 
@@ -650,6 +731,14 @@ async def test_effective_budget_cap_and_atomic_redis_reservation(
             "postgresql+asyncpg://user:pass@db.example.com/bifrost"
             "?sslmode=verify-full&ssl=true&channel_binding=require",
             "postgresql+asyncpg://user:pass@db.example.com/bifrost?ssl=true",
+        ),
+        (
+            "postgresql://user:pass@db.example.com/bifrost?sslmode=verify-full",
+            "postgresql+asyncpg://user:pass@db.example.com/bifrost?ssl=verify-full",
+        ),
+        (
+            "postgresql://user:pass@db.example.com/bifrost?sslmode=verify-ca",
+            "postgresql+asyncpg://user:pass@db.example.com/bifrost?ssl=verify-ca",
         ),
         (
             "sqlite+aiosqlite:///./bifrost.db",

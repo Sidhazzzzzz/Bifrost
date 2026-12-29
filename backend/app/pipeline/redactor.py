@@ -11,15 +11,12 @@ REDACTED_CARD = "[REDACTED_CARD]"
 REDACTED_PASSWORD = "[REDACTED_PASSWORD]"
 REDACTED_PRIVATE_KEY = "[REDACTED_PRIVATE_KEY]"
 
-MAX_SCAN_CHARS = 100_000
 MAX_ENTROPY_TOKEN_LEN = 256
 
-_PEM_PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----"
-    r"(?:[\s\S]{0,8192}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----)?"
-)
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----")
 _JWT_RE = re.compile(
-    r"\beyJ[A-Za-z0-9_-]{8,512}\.eyJ[A-Za-z0-9_-]{8,1024}\.[A-Za-z0-9_-]{10,512}\b"
+    r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"
 )
 _API_KEY_RE = re.compile(
     r"\b(?:"
@@ -36,7 +33,7 @@ _API_KEY_RE = re.compile(
 )
 _EMAIL_RE = re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@"
-    r"[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}(?![A-Za-z0-9.-])"
+    r"[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}(?![A-Za-z0-9-]|\.[A-Za-z0-9])"
 )
 _CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
 _PHONE_RE = re.compile(
@@ -96,10 +93,6 @@ def redact_text(text: str) -> RedactionResult:
     if not text:
         return RedactionResult(redacted_text=text, count=0, tags=[])
 
-    # Cap per-message scan length so worst-case latency stays strictly bounded on huge inputs.
-    scan_text = text[:MAX_SCAN_CHARS]
-    tail = text[MAX_SCAN_CHARS:]
-
     count = 0
     tags: list[str] = []
 
@@ -108,6 +101,28 @@ def redact_text(text: str) -> RedactionResult:
         count += 1
         if tag not in tags:
             tags.append(tag)
+
+    def _sub_pem(source: str) -> str:
+        if "-----BEGIN " not in source:
+            return source
+        parts: list[str] = []
+        pos = 0
+        for begin in _PEM_BEGIN_RE.finditer(source):
+            start, begin_end = begin.span()
+            if start < pos:
+                continue
+            parts.append(source[pos:start])
+            window_end = min(len(source), begin_end + 8192)
+            next_begin = _PEM_BEGIN_RE.search(source, begin_end, window_end)
+            search_end = next_begin.start() if next_begin is not None else window_end
+            end_match = _PEM_END_RE.search(source, begin_end, search_end)
+            pos = end_match.end() if end_match is not None else begin_end
+            _record("PRIVATE_KEY")
+            parts.append(REDACTED_PRIVATE_KEY)
+        if pos == 0:
+            return source
+        parts.append(source[pos:])
+        return "".join(parts)
 
     def _sub_fixed(pattern: re.Pattern[str], placeholder: str, tag: str, value: str) -> str:
         def _repl(_match: re.Match[str]) -> str:
@@ -171,7 +186,7 @@ def redact_text(text: str) -> RedactionResult:
         return _HIGH_ENTROPY_TOKEN_RE.sub(_repl, source)
 
     # Run higher-specificity patterns first so cards/phones never mangle keys or JWTs.
-    result = _sub_fixed(_PEM_PRIVATE_KEY_RE, REDACTED_PRIVATE_KEY, "PRIVATE_KEY", scan_text)
+    result = _sub_pem(text)
     result = _sub_fixed(_JWT_RE, REDACTED_JWT, "JWT", result)
     result = _sub_fixed(_API_KEY_RE, REDACTED_API_KEY, "API_KEY", result)
     if "@" in result:
@@ -182,4 +197,4 @@ def redact_text(text: str) -> RedactionResult:
     result = _PASSWORD_ASSIGN_RE.sub(_sub_password_assign, result)
     result = _sub_high_entropy(result)
 
-    return RedactionResult(redacted_text=result + tail, count=count, tags=tags)
+    return RedactionResult(redacted_text=result, count=count, tags=tags)

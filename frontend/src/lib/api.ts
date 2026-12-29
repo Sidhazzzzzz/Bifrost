@@ -346,6 +346,15 @@ export interface ChatCompletionCallbacks {
   signal?: AbortSignal;
 }
 
+export class ApiError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 export async function runChatCompletion(
   params: ChatCompletionParams,
   callbacks: ChatCompletionCallbacks
@@ -384,7 +393,7 @@ export async function runChatCompletion(
     } catch {
       // Keep status code error.
     }
-    throw new Error(detail);
+    throw new ApiError(detail, res.status);
   }
 
   const contentType = res.headers.get("content-type") || "";

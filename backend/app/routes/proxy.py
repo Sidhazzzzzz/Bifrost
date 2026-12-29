@@ -1,6 +1,7 @@
 import asyncio
 import time
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import urlparse
 
@@ -48,6 +49,7 @@ from app.pipeline.upstream import (
 
 router = APIRouter(prefix="/v1", tags=["proxy"])
 DEFAULT_RESERVE_OUTPUT_TOKENS = 1024
+_PENDING_SETTLE_TASKS: set[asyncio.Task[Any]] = set()
 _CACHE_SCOPE_KEYS = (
     "temperature",
     "top_p",
@@ -178,6 +180,70 @@ def _http_client(request: Request, *, pinned_ip: str | None) -> Any:
     return client
 
 
+def _claim_budget_reservation(ctx: dict[str, Any]) -> tuple[str, float] | None:
+    if ctx.get("budget_settled"):
+        return None
+    ctx["budget_settled"] = True
+    reservation = ctx.get("budget_reservation")
+    ctx["budget_reservation"] = None
+    return reservation
+
+
+async def _settle_budget(
+    ctx: dict[str, Any], *, status_code: int, stream_completed: bool, cost_actual: float
+) -> None:
+    reservation = _claim_budget_reservation(ctx)
+    if reservation is None:
+        return
+    res_date, res_amount = reservation
+    settled = 0.0 if (status_code >= 400 or not stream_completed) else cost_actual
+    task = asyncio.create_task(
+        reconcile_daily_budget(ctx.get("redis"), ctx["tenant_id"], res_date, res_amount, settled)
+    )
+    _PENDING_SETTLE_TASKS.add(task)
+    task.add_done_callback(_PENDING_SETTLE_TASKS.discard)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        pass
+
+
+def _wrap_live_stream(
+    inner: AsyncIterator[bytes],
+    ctx: dict[str, Any],
+    *,
+    status_code: int,
+    metrics: StreamMetrics,
+) -> AsyncIterator[bytes]:
+    async def _gen() -> AsyncIterator[bytes]:
+        try:
+            async for chunk in inner:
+                yield chunk
+        finally:
+            try:
+                await inner.aclose()
+            except Exception:
+                pass
+            if status_code >= 400 or not metrics.completed:
+                cost_actual = 0.0
+            else:
+                _, cost_actual = calculate_costs(
+                    ctx["model_requested"],
+                    metrics.model_served,
+                    ctx["tokens_in_orig"],
+                    metrics.input_tokens,
+                    metrics.output_tokens,
+                )
+            await _settle_budget(
+                ctx,
+                status_code=status_code,
+                stream_completed=metrics.completed,
+                cost_actual=cost_actual,
+            )
+
+    return _gen()
+
+
 async def _finalize_and_persist(
     ctx: dict[str, Any], *, provider: str, model_served: str, status_code: int,
     stream_completed: bool, tokens_in_sent: int, tokens_out: int, ttft_ms: float, total_ms: float,
@@ -191,13 +257,12 @@ async def _finalize_and_persist(
         )
         if is_cache_hit:
             cost_actual = 0.0
-    reservation = ctx.get("budget_reservation")
-    if reservation is not None:
-        res_date, res_amount = reservation
-        settled = 0.0 if (status_code >= 400 or not stream_completed) else cost_actual
-        await reconcile_daily_budget(
-            ctx.get("redis"), ctx["tenant_id"], res_date, res_amount, settled
-        )
+    await _settle_budget(
+        ctx,
+        status_code=status_code,
+        stream_completed=stream_completed,
+        cost_actual=cost_actual,
+    )
     cache: SemanticCache | None = ctx["cache"]
     if (
         not is_cache_hit and not ctx["bypass"] and not ctx["is_anon_byok"]
@@ -224,6 +289,7 @@ async def _finalize_and_persist(
             total_ms=total_ms, redaction_count=ctx["redaction_count"],
             finish_reasons=finish_reasons, stage_timings=ctx["stage_timings"],
             diff_payload=ctx["diff_payload"],
+            accounting_date=ctx.get("accounting_date"),
         ),
     )
 
@@ -279,7 +345,7 @@ async def chat_completions(
             authorization, session=session, sandbox_mode=cfg.SANDBOX_MODE
         )
         await check_rate_limit(redis_client, auth, client_ip=client_ip)
-        db_spent_usd = await check_daily_budget(session, auth)
+        db_spent_usd, budget_snapshot_date = await check_daily_budget(session, auth)
     timings["guard_ms"] = round((time.perf_counter() - t0) * 1000, 2)
 
     t0 = time.perf_counter()
@@ -336,7 +402,8 @@ async def chat_completions(
 
     ctx: dict[str, Any] = {
         "session_factory": session_factory, "cache": cache, "bypass": bypass, "mode": mode,
-        "redis": redis_client, "budget_reservation": None,
+        "redis": redis_client, "budget_reservation": None, "budget_settled": False,
+        "accounting_date": budget_snapshot_date,
         "upstream_host": upstream_host, "is_anon_byok": is_anon_byok,
         "trace_id": trace_id, "tenant_id": auth.tenant_id, "model_requested": body.model,
         "cache_status": cache_status, "profile": profile, "similarity_score": similarity,
@@ -427,9 +494,17 @@ async def chat_completions(
     est_cost_usd = calculate_cost(model_served, comp.tokens_in_sent, est_out)
 
     if mode == "sandbox":
-        ctx["budget_reservation"] = await reserve_daily_budget(
-            redis_client, auth, est_cost_usd, db_spent_usd=db_spent_usd
+        reservation = await reserve_daily_budget(
+            redis_client,
+            auth,
+            est_cost_usd,
+            db_spent_usd=db_spent_usd,
+            snapshot_date=budget_snapshot_date,
+            session_factory=session_factory,
         )
+        ctx["budget_reservation"] = reservation
+        if reservation is not None:
+            ctx["accounting_date"] = reservation[0]
         t0 = time.perf_counter()
         if body.stream:
             m = StreamMetrics(model_served=model_served, input_tokens=comp.tokens_in_sent)
@@ -481,9 +556,24 @@ async def chat_completions(
             status_code=503, detail=str(exc), headers={"Retry-After": str(exc.retry_after_s)}
         ) from exc
 
-    ctx["budget_reservation"] = await reserve_daily_budget(
-        redis_client, auth, est_cost_usd, db_spent_usd=db_spent_usd
-    )
+    try:
+        reservation = await reserve_daily_budget(
+            redis_client,
+            auth,
+            est_cost_usd,
+            db_spent_usd=db_spent_usd,
+            snapshot_date=budget_snapshot_date,
+            session_factory=session_factory,
+        )
+    except asyncio.CancelledError:
+        breaker.release_probe_nowait()
+        raise
+    except BaseException:
+        await breaker.release_probe()
+        raise
+    ctx["budget_reservation"] = reservation
+    if reservation is not None:
+        ctx["accounting_date"] = reservation[0]
     client = _http_client(request, pinned_ip=pinned_ip)
     payload = {
         **body.model_dump(exclude_none=True),
@@ -493,12 +583,7 @@ async def chat_completions(
     t0 = time.perf_counter()
 
     async def _release_reservation() -> None:
-        reservation = ctx.get("budget_reservation")
-        if reservation is not None:
-            ctx["budget_reservation"] = None
-            await reconcile_daily_budget(
-                redis_client, auth.tenant_id, reservation[0], reservation[1], 0.0
-            )
+        await _settle_budget(ctx, status_code=500, stream_completed=False, cost_actual=0.0)
 
     if body.stream:
         m = StreamMetrics(model_served=model_served, input_tokens=comp.tokens_in_sent)
@@ -525,7 +610,8 @@ async def chat_completions(
             await _release_reservation()
             return JSONResponse(status_code=status_code, content=out, headers=hdr)
         return StreamingResponse(
-            out, status_code=status_code, media_type="text/event-stream", headers=hdr,
+            _wrap_live_stream(out, ctx, status_code=status_code, metrics=m),
+            status_code=status_code, media_type="text/event-stream", headers=hdr,
             background=_stream_bg(ctx, req_start=req_start, upstream_start=t0,
                                   provider=provider, status_code=status_code, metrics=m),
         )

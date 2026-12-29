@@ -69,6 +69,7 @@ export interface PipelineXRayProps {
   streaming: boolean;
   turnNumber: number | null;
   error: string | null;
+  errorStatus?: number | null;
   stopped: boolean;
   elapsedMs: number | null;
 }
@@ -100,6 +101,7 @@ export function PipelineXRay({
   streaming,
   turnNumber,
   error,
+  errorStatus = null,
   stopped,
   elapsedMs,
 }: PipelineXRayProps) {
@@ -109,7 +111,11 @@ export function PipelineXRay({
 
   const threshold = PROFILE_THRESHOLDS[profile];
   const hasResponse = Boolean(headers?.traceId);
-  const blockedBeforePipeline = Boolean(error) && !hasResponse;
+  const blockedBeforePipeline =
+    Boolean(error) &&
+    !hasResponse &&
+    (errorStatus === 401 || errorStatus === 413 || errorStatus === 429);
+  const unknownFailure = Boolean(error) && !hasResponse && !blockedBeforePipeline;
   const isCacheHit = hasResponse && (headers?.cache === "L1_EXACT" || headers?.cache === "L2_SEMANTIC");
   const tokensSaved = hasResponse && headers?.tokensSaved ? Number(headers.tokensSaved) : 0;
   const costSaved = hasResponse && headers?.costSavedUsd ? Number(headers.costSavedUsd) : 0;
@@ -142,48 +148,58 @@ export function PipelineXRay({
       name: "Guard & Auth",
       subtitle: blockedBeforePipeline
         ? "Rejected before pipeline"
-        : hasResponse
-          ? headers!.mode === "live"
-            ? "BYOK key · SSRF check"
-            : "Sandbox tenant · RPM"
-          : byokActive
-            ? "BYOK · SSRF guard"
-            : "SHA-256 · RPM cap",
+        : unknownFailure
+          ? "Telemetry unavailable"
+          : hasResponse
+            ? headers!.mode === "live"
+              ? "BYOK key · SSRF check"
+              : "Sandbox tenant · RPM"
+            : byokActive
+              ? "BYOK · SSRF guard"
+              : "SHA-256 · RPM cap",
       badge: blockedBeforePipeline
         ? "Blocked"
-        : hasResponse
-          ? "Passed"
-          : streaming
-            ? "Checking"
-            : "Armed",
+        : unknownFailure
+          ? "Unknown"
+          : hasResponse
+            ? "Passed"
+            : streaming
+              ? "Checking"
+              : "Armed",
       tone: blockedBeforePipeline
         ? "rose"
-        : hasResponse
-          ? "emerald"
-          : streaming
-            ? "active"
-            : "armed",
+        : unknownFailure
+          ? "neutral"
+          : hasResponse
+            ? "emerald"
+            : streaming
+              ? "active"
+              : "armed",
     },
     {
       index: 2,
       name: "PII Redactor",
       subtitle: blockedBeforePipeline
         ? "Not reached"
-        : hasResponse
-          ? redactions > 0
-            ? "Secrets masked pre-dispatch"
-            : "No secrets or PII detected"
-          : "API keys, JWT, PII",
+        : unknownFailure
+          ? "Telemetry unavailable"
+          : hasResponse
+            ? redactions > 0
+              ? "Secrets masked pre-dispatch"
+              : "No secrets or PII detected"
+            : "API keys, JWT, PII",
       badge: blockedBeforePipeline
         ? "Skipped"
-        : hasResponse
-          ? redactions > 0
-            ? `${redactions} masked`
-            : "0 PII"
-          : streaming
-            ? "Scanning"
-            : "Armed",
-      tone: blockedBeforePipeline
+        : unknownFailure
+          ? "Unknown"
+          : hasResponse
+            ? redactions > 0
+              ? `${redactions} masked`
+              : "0 PII"
+            : streaming
+              ? "Scanning"
+              : "Armed",
+      tone: blockedBeforePipeline || unknownFailure
         ? "neutral"
         : hasResponse
           ? redactions > 0
@@ -198,35 +214,39 @@ export function PipelineXRay({
       name: "Semantic Cache",
       subtitle: blockedBeforePipeline
         ? "Not reached"
-        : hasResponse
-          ? headers!.cache === "L1_EXACT"
-            ? "Exact SHA-256 Redis hit"
-            : headers!.cache === "L2_SEMANTIC"
-              ? "bge-small cosine match"
-              : headers!.cache === "BYPASS"
-                ? "Skipped by request flag"
-                : "No match in L1 or L2"
-          : cacheBypass
-            ? "Skipped on next send"
-            : "L1 Redis + L2 vector",
+        : unknownFailure
+          ? "Telemetry unavailable"
+          : hasResponse
+            ? headers!.cache === "L1_EXACT"
+              ? "Exact SHA-256 Redis hit"
+              : headers!.cache === "L2_SEMANTIC"
+                ? "bge-small cosine match"
+                : headers!.cache === "BYPASS"
+                  ? "Skipped by request flag"
+                  : "No match in L1 or L2"
+            : cacheBypass
+              ? "Skipped on next send"
+              : "L1 Redis + L2 vector",
       badge: blockedBeforePipeline
         ? "Skipped"
-        : hasResponse
-          ? headers!.cache === "L1_EXACT"
-            ? "L1 100%"
-            : headers!.cache === "L2_SEMANTIC"
-              ? similarityPct
-                ? `L2 ${similarityPct}%`
-                : "L2 Hit"
-              : headers!.cache === "BYPASS"
-                ? "Bypassed"
-                : "Miss"
-          : cacheBypass
-            ? "Bypassed"
-            : streaming
-              ? "Lookup"
-              : "L1+L2 armed",
-      tone: blockedBeforePipeline
+        : unknownFailure
+          ? "Unknown"
+          : hasResponse
+            ? headers!.cache === "L1_EXACT"
+              ? "L1 100%"
+              : headers!.cache === "L2_SEMANTIC"
+                ? similarityPct
+                  ? `L2 ${similarityPct}%`
+                  : "L2 Hit"
+                : headers!.cache === "BYPASS"
+                  ? "Bypassed"
+                  : "Miss"
+            : cacheBypass
+              ? "Bypassed"
+              : streaming
+                ? "Lookup"
+                : "L1+L2 armed",
+      tone: blockedBeforePipeline || unknownFailure
         ? "neutral"
         : hasResponse
           ? isCacheHit
@@ -245,29 +265,33 @@ export function PipelineXRay({
       name: "Token Compressor",
       subtitle: blockedBeforePipeline
         ? "Not reached"
-        : hasResponse
-          ? isCacheHit
-            ? "Short-circuited on cache hit"
-            : tokensSaved > 0
-              ? `${profile} pass · code safe`
-              : "No reducible filler found"
-          : profile === "aggressive"
-            ? "Aggressive filler pruning"
-            : "Safe · preserves code",
+        : unknownFailure
+          ? "Telemetry unavailable"
+          : hasResponse
+            ? isCacheHit
+              ? "Short-circuited on cache hit"
+              : tokensSaved > 0
+                ? `${profile} pass · code safe`
+                : "No reducible filler found"
+            : profile === "aggressive"
+              ? "Aggressive filler pruning"
+              : "Safe · preserves code",
       badge: blockedBeforePipeline
         ? "Skipped"
-        : hasResponse
-          ? isCacheHit
-            ? `${tokensSaved} saved`
-            : tokensSaved > 0
-              ? `-${tokensSaved} tok`
-              : "0 saved"
-          : streaming
-            ? "Ready"
-            : profile === "aggressive"
-              ? "Aggressive"
-              : "Safe",
-      tone: blockedBeforePipeline
+        : unknownFailure
+          ? "Unknown"
+          : hasResponse
+            ? isCacheHit
+              ? `${tokensSaved} saved`
+              : tokensSaved > 0
+                ? `-${tokensSaved} tok`
+                : "0 saved"
+            : streaming
+              ? "Ready"
+              : profile === "aggressive"
+                ? "Aggressive"
+                : "Safe",
+      tone: blockedBeforePipeline || unknownFailure
         ? "neutral"
         : hasResponse
           ? tokensSaved > 0
@@ -282,25 +306,29 @@ export function PipelineXRay({
       name: "ONNX Router",
       subtitle: blockedBeforePipeline
         ? "Not reached"
-        : hasResponse
-          ? escalated
-            ? "Escalated to frontier tier"
-            : isCacheHit
-              ? "Reused cached route"
-              : `${profile} · cutoff ${threshold.toFixed(2)}`
-          : routePin
-            ? `Pinned to ${modelRequested}`
-            : `${profile} · cutoff ${threshold.toFixed(2)}`,
+        : unknownFailure
+          ? "Telemetry unavailable"
+          : hasResponse
+            ? escalated
+              ? "Escalated to frontier tier"
+              : isCacheHit
+                ? "Reused cached route"
+                : `${profile} · cutoff ${threshold.toFixed(2)}`
+            : routePin
+              ? `Pinned to ${modelRequested}`
+              : `${profile} · cutoff ${threshold.toFixed(2)}`,
       badge: blockedBeforePipeline
         ? "Skipped"
-        : hasResponse
-          ? headers!.modelServed ?? modelRequested
-          : routePin
-            ? "Pinned"
-            : streaming
-              ? "Scoring"
-              : "Armed",
-      tone: blockedBeforePipeline
+        : unknownFailure
+          ? "Unknown"
+          : hasResponse
+            ? headers!.modelServed ?? modelRequested
+            : routePin
+              ? "Pinned"
+              : streaming
+                ? "Scoring"
+                : "Armed",
+      tone: blockedBeforePipeline || unknownFailure
         ? "neutral"
         : hasResponse
           ? escalated
@@ -319,15 +347,19 @@ export function PipelineXRay({
       name: "Upstream / SSE",
       subtitle: blockedBeforePipeline
         ? "Not reached"
-        : hasResponse
-          ? isCacheHit
-            ? stream
-              ? "Replayed from cache (SSE)"
-              : "Served from cache (JSON)"
-            : headers!.mode === "live"
-              ? "Proxied via BYOK provider"
-              : "Deterministic sandbox mock"
-          : `${stream ? "SSE stream" : "JSON"} · ${byokActive ? "Live BYOK" : "Sandbox"}`,
+        : unknownFailure
+          ? errorStatus
+            ? `Request failed (HTTP ${errorStatus})`
+            : "Request failed · no trace headers"
+          : hasResponse
+            ? isCacheHit
+              ? stream
+                ? "Replayed from cache (SSE)"
+                : "Served from cache (JSON)"
+              : headers!.mode === "live"
+                ? "Proxied via BYOK provider"
+                : "Deterministic sandbox mock"
+            : `${stream ? "SSE stream" : "JSON"} · ${byokActive ? "Live BYOK" : "Sandbox"}`,
       badge: blockedBeforePipeline
         ? "Skipped"
         : error
@@ -532,7 +564,7 @@ export function PipelineXRay({
           <div className="px-3 py-3 pr-5">
             <dt className="font-mono text-[10px] uppercase text-ink-faint">Overhead</dt>
             <dd className="metric-num mt-1 text-sm font-semibold text-ink">
-              {hasResponse && headers?.overheadMs ? `${headers.overheadMs}ms` : blockedBeforePipeline ? "—" : "Ready"}
+              {hasResponse && headers?.overheadMs ? `${headers.overheadMs}ms` : blockedBeforePipeline || unknownFailure ? "—" : "Ready"}
             </dd>
           </div>
         </dl>

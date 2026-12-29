@@ -237,6 +237,7 @@ export function App() {
             <Suspense fallback={<PageFallback />}>
               <PlaygroundPage
                 key={`playground-${workspace.tenantId}`}
+                isActive={route.tab === "playground"}
                 model={model}
                 onModelChange={setModel}
                 profile={profile}

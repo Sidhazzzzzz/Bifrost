@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.config import Settings
-from app.db.models import DailyUsage, RequestLog
+from app.db.models import ApiKey, DailyUsage, RequestLog, Tenant, generate_virtual_key
 from app.db.session import SANDBOX_TENANT_ID, create_engine, create_session_factory, init_db
 from app.main import create_app
 from app.pipeline.pricing import (
@@ -20,8 +20,13 @@ from app.pipeline.pricing import (
     calculate_costs,
     count_tokens,
     get_model_pricing,
+    list_models,
 )
-from app.pipeline.telemetry import TelemetryRecord, build_genai_attributes
+from app.pipeline.telemetry import (
+    TelemetryRecord,
+    build_genai_attributes,
+    persist_request_telemetry,
+)
 from app.pipeline.upstream import (
     CircuitBreaker,
     CircuitBreakerRegistry,
@@ -621,3 +626,157 @@ async def test_cancelled_error_pre_header_releases_half_open_probe() -> None:
         assert b2._probe_in_flight is False
     finally:
         await fake_client.aclose()
+
+
+def test_legacy_anthropic_models_classify_via_get_model_pricing_only() -> None:
+    listed_ids = {m["id"] for m in list_models()}
+    for legacy_id in ("claude-3-5-haiku", "claude-3-5-sonnet"):
+        assert legacy_id not in PRICING_REGISTRY
+        assert legacy_id not in listed_ids
+
+    assert get_model_pricing("claude-3-5-haiku").tier == "fast"
+    assert get_model_pricing("claude-3-5-haiku-20241022").tier == "fast"
+    assert get_model_pricing("claude-3-5-sonnet").tier == "frontier"
+
+
+async def test_reserve_budget_429_and_cancel_release_half_open_probe(proxy_env: tuple) -> None:
+    app, client, session_factory = proxy_env
+    async with session_factory() as session:
+        tenant = Tenant(name="Probe Co", daily_budget_usd=5.0)
+        session.add(tenant)
+        await session.flush()
+        raw_key, key_prefix, key_hash = generate_virtual_key()
+        session.add(
+            ApiKey(
+                tenant_id=tenant.id,
+                key_prefix=key_prefix,
+                key_hash=key_hash,
+                daily_budget_usd=5.0,
+            )
+        )
+        await session.commit()
+
+    clock = _FakeClock()
+    registry = CircuitBreakerRegistry(failure_threshold=1, cooldown_seconds=10.0, clock=clock)
+    app.state.circuit_breakers = registry
+    breaker = registry.get("openai")
+    await breaker.record_failure()
+    clock.advance(10.0)
+
+    from fastapi import HTTPException
+
+    with patch(
+        "app.routes.proxy.reserve_daily_budget",
+        new=AsyncMock(side_effect=HTTPException(status_code=429, detail="budget exceeded")),
+    ):
+        resp = await client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {raw_key}",
+                "X-Provider-Key": "provider-key",
+            },
+            json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+        )
+    assert resp.status_code == 429
+    assert breaker.state == CircuitState.OPEN
+    assert breaker._probe_in_flight is False
+
+    # Also verify CancelledError releases the HALF_OPEN probe synchronously.
+    with patch(
+        "app.routes.proxy.reserve_daily_budget",
+        new=AsyncMock(side_effect=asyncio.CancelledError()),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await client.post(
+                "/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {raw_key}",
+                    "X-Provider-Key": "provider-key",
+                },
+                json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+            )
+    assert breaker.state == CircuitState.OPEN
+    assert breaker._probe_in_flight is False
+
+
+async def test_live_stream_read_error_settles_reservation_once() -> None:
+    from app.routes.proxy import _stream_bg, _wrap_live_stream
+
+    reconcile_mock = AsyncMock()
+    ctx = {
+        "redis": object(),
+        "tenant_id": "t-stream",
+        "budget_reservation": ("2026-12-28", 1.50),
+        "budget_settled": False,
+        "accounting_date": "2026-12-28",
+        "model_requested": "gpt-4o",
+        "tokens_in_orig": 10,
+        "overhead_ms": 1.0,
+        "stage_timings": {},
+        "session_factory": None,
+        "cache": None,
+        "bypass": True,
+        "is_anon_byok": False,
+        "upstream_host": "",
+        "trace_id": "trace-stream-err",
+        "cache_status": "BYPASS",
+        "profile": "balanced",
+        "similarity_score": None,
+        "redaction_count": 0,
+        "diff_payload": {},
+        "redacted_messages": [],
+        "cache_params": {},
+        "miss_vector": None,
+    }
+    metrics = StreamMetrics(model_served="gpt-4o", input_tokens=10)
+
+    async def _failing_stream() -> AsyncIterator[bytes]:
+        yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+        raise httpx.ReadError("boom")
+
+    with patch("app.routes.proxy.reconcile_daily_budget", new=reconcile_mock):
+        wrapped = _wrap_live_stream(_failing_stream(), ctx, status_code=200, metrics=metrics)
+        with pytest.raises(httpx.ReadError):
+            async for _ in wrapped:
+                pass
+        assert reconcile_mock.await_count == 1
+        assert reconcile_mock.await_args.args == (
+            ctx["redis"], "t-stream", "2026-12-28", 1.50, 0.0
+        )
+
+        # Calling background task afterward must NOT double-settle.
+        bg = _stream_bg(
+            ctx,
+            req_start=0.0,
+            upstream_start=0.0,
+            provider="openai",
+            status_code=200,
+            metrics=metrics,
+        )
+        await bg()
+        assert reconcile_mock.await_count == 1
+
+
+async def test_telemetry_uses_accounting_date(proxy_env: tuple) -> None:
+    _, _, session_factory = proxy_env
+    await persist_request_telemetry(
+        session_factory,
+        TelemetryRecord(
+            trace_id="trace-acct-date",
+            tenant_id=SANDBOX_TENANT_ID,
+            provider="sandbox",
+            model_requested="sandbox-fast",
+            model_served="sandbox-fast",
+            tokens_in_orig=10,
+            tokens_in_sent=10,
+            tokens_out=5,
+            cost_baseline_usd=0.01,
+            cost_actual_usd=0.005,
+            accounting_date="2026-01-15",
+        ),
+    )
+    async with session_factory() as session:
+        usage = await session.get(DailyUsage, (SANDBOX_TENANT_ID, "2026-01-15"))
+        assert usage is not None
+        assert usage.requests == 1
+        assert usage.cost_spent_usd == pytest.approx(0.005)

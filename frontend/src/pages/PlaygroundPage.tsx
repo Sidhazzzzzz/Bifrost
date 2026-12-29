@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  ApiError,
   runChatCompletion,
   type BifrostHeaders,
   type BifrostProfile,
@@ -137,6 +138,7 @@ interface ThreadMessage {
   headers: BifrostHeaders | null;
   elapsedMs: number | null;
   error: string | null;
+  errorStatus?: number | null;
   stopped: boolean;
   streaming: boolean;
 }
@@ -172,6 +174,7 @@ function formatInlineFooter(msg: ThreadMessage): string[] {
 }
 
 export interface PlaygroundPageProps {
+  isActive?: boolean;
   model: string;
   onModelChange: (model: string) => void;
   profile: BifrostProfile;
@@ -183,6 +186,7 @@ export interface PlaygroundPageProps {
 }
 
 export function PlaygroundPage({
+  isActive = true,
   model,
   onModelChange,
   profile,
@@ -276,11 +280,14 @@ export function PlaygroundPage({
 
   // Auto-resize composer textarea
   useEffect(() => {
+    if (!isActive) return;
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
-  }, [input]);
+    if (el.scrollHeight > 0) {
+      el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
+    }
+  }, [input, isActive]);
 
   // Keep thread scrolled to latest token
   useEffect(() => {
@@ -410,10 +417,13 @@ export function PlaygroundPage({
         );
       } else {
         const msg = err instanceof Error ? err.message : "Request failed";
+        const errStatus = err instanceof ApiError ? err.status : null;
         toast(msg, "error");
         setMessages((prev) =>
           prev.map((m) =>
-            m.id === assistantId ? { ...m, elapsedMs: elapsed, streaming: false, error: msg } : m
+            m.id === assistantId
+              ? { ...m, elapsedMs: elapsed, streaming: false, error: msg, errorStatus: errStatus }
+              : m
           )
         );
       }
@@ -467,6 +477,7 @@ export function PlaygroundPage({
     streaming: inspectedMessage?.streaming ?? false,
     turnNumber: inspectedTurnNumber,
     error: inspectedMessage?.error ?? null,
+    errorStatus: inspectedMessage?.errorStatus ?? null,
     stopped: inspectedMessage?.stopped ?? false,
     elapsedMs: inspectedMessage?.elapsedMs ?? null,
   };

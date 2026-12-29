@@ -13,7 +13,7 @@ import redis.asyncio as redis
 import structlog
 from fastapi import HTTPException, Request
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.db.models import ApiKey, DailyUsage, Tenant, hash_api_key
@@ -59,6 +59,44 @@ end
 redis.call('ZADD', key, now_ms, member)
 redis.call('PEXPIRE', key, window_ms + 1000)
 return {1, count + 1, 0}
+"""
+
+# Atomic daily budget reservation: seed NX, check before incrementing, then INCRBYFLOAT + EXPIRE.
+_RESERVE_BUDGET_LUA = """
+local key = KEYS[1]
+local db_spent = tonumber(ARGV[1])
+local est = tonumber(ARGV[2])
+local cap = tonumber(ARGV[3])
+local ttl = tonumber(ARGV[4])
+
+if db_spent > 0 then
+    redis.call('SET', key, ARGV[1], 'EX', ttl, 'NX')
+end
+local current = tonumber(redis.call('GET', key) or '0')
+if current + est > cap + 1e-9 then
+    return {0, tostring(current)}
+end
+local updated = redis.call('INCRBYFLOAT', key, est)
+redis.call('EXPIRE', key, ttl)
+return {1, tostring(updated)}
+"""
+
+# Apply delta only when key exists; clamp at 0 so stale reservations never corrupt rebuilt state.
+_RECONCILE_BUDGET_LUA = """
+local key = KEYS[1]
+local delta = tonumber(ARGV[1])
+local ttl = tonumber(ARGV[2])
+
+if redis.call('EXISTS', key) == 0 then
+    return {0, '0'}
+end
+local updated = tonumber(redis.call('INCRBYFLOAT', key, delta))
+if updated < 0 then
+    redis.call('SET', key, '0', 'EX', ttl)
+    return {1, '0'}
+end
+redis.call('EXPIRE', key, ttl)
+return {1, tostring(updated)}
 """
 
 logger = structlog.get_logger("bifrost.guard")
@@ -406,16 +444,16 @@ async def check_daily_budget(
     auth: AuthContext,
     *,
     now: datetime | None = None,
-) -> float:
+) -> tuple[float, str]:
     """Reject requests with 429 when tenant daily spend has reached the budget cap.
 
-    Returns the persisted DB spend for today so callers can seed Redis reservations.
+    Returns (db_spent_usd, snapshot_date) so Redis reservations seed the matching UTC day.
     """
-    # Sandbox uses mock responses and stays RPM-limited so simulated spend never locks the demo.
-    if auth.is_sandbox:
-        return 0.0
     current = now or datetime.now(UTC)
     today = current.date().isoformat()
+    # Sandbox uses mock responses and stays RPM-limited so simulated spend never locks the demo.
+    if auth.is_sandbox:
+        return 0.0, today
     usage = await session.get(DailyUsage, (auth.tenant_id, today))
     spent = float(usage.cost_spent_usd) if usage is not None else 0.0
     if spent >= auth.daily_budget_usd:
@@ -424,7 +462,7 @@ async def check_daily_budget(
             detail=f"Daily budget limit of ${auth.daily_budget_usd:.2f} USD exceeded",
             headers={"Retry-After": str(_seconds_until_next_utc_day(current))},
         )
-    return spent
+    return spent, today
 
 
 async def reserve_daily_budget(
@@ -433,9 +471,11 @@ async def reserve_daily_budget(
     estimated_cost_usd: float,
     *,
     db_spent_usd: float = 0.0,
+    snapshot_date: str | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
     now: datetime | None = None,
 ) -> tuple[str, float] | None:
-    """Atomically reserve estimated spend in Redis; fail open if Redis is unavailable."""
+    """Atomically reserve estimated spend in Redis via Lua; fail open if Redis is unavailable."""
     if auth.is_sandbox or estimated_cost_usd <= 0.0:
         return None
     if redis_client is None:
@@ -444,21 +484,38 @@ async def reserve_daily_budget(
 
     current = now or datetime.now(UTC)
     today = current.date().isoformat()
+    seed_spent = db_spent_usd
+    if snapshot_date is not None and snapshot_date != today:
+        if session_factory is not None:
+            async with session_factory() as session:
+                usage = await session.get(DailyUsage, (auth.tenant_id, today))
+                seed_spent = float(usage.cost_spent_usd) if usage is not None else 0.0
+        else:
+            seed_spent = 0.0
+        if seed_spent >= auth.daily_budget_usd:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Daily budget limit of ${auth.daily_budget_usd:.2f} USD exceeded",
+                headers={"Retry-After": str(_seconds_until_next_utc_day(current))},
+            )
+
     key = f"bf:budget:{auth.tenant_id}:{today}"
     try:
-        if db_spent_usd > 0.0:
-            await redis_client.set(key, f"{db_spent_usd:.8f}", ex=BUDGET_TTL_SECONDS, nx=True)
-        new_total = float(await redis_client.incrbyfloat(key, estimated_cost_usd))
-        await redis_client.expire(key, BUDGET_TTL_SECONDS)
+        res = await redis_client.eval(
+            _RESERVE_BUDGET_LUA,
+            1,
+            key,
+            f"{seed_spent:.8f}",
+            f"{estimated_cost_usd:.8f}",
+            f"{auth.daily_budget_usd:.8f}",
+            BUDGET_TTL_SECONDS,
+        )
+        allowed = int(res[0])
     except Exception as exc:
         logger.warning("budget_reserve_fail_open", tenant_id=auth.tenant_id, error=str(exc))
         return None
 
-    if new_total > auth.daily_budget_usd + 1e-9:
-        try:
-            await redis_client.incrbyfloat(key, -estimated_cost_usd)
-        except Exception as exc:
-            logger.warning("budget_rollback_failed", tenant_id=auth.tenant_id, error=str(exc))
+    if allowed == 0:
         raise HTTPException(
             status_code=429,
             detail=f"Daily budget limit of ${auth.daily_budget_usd:.2f} USD exceeded",
@@ -482,8 +539,13 @@ async def reconcile_daily_budget(
         return
     key = f"bf:budget:{tenant_id}:{date_str}"
     try:
-        await redis_client.incrbyfloat(key, delta)
-        await redis_client.expire(key, BUDGET_TTL_SECONDS)
+        await redis_client.eval(
+            _RECONCILE_BUDGET_LUA,
+            1,
+            key,
+            f"{delta:.8f}",
+            BUDGET_TTL_SECONDS,
+        )
     except Exception as exc:
         logger.warning("budget_reconcile_failed", tenant_id=tenant_id, error=str(exc))
 

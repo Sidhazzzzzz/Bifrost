@@ -49,7 +49,7 @@ class Settings(BaseSettings):
                     continue
                 if low == "sslmode" and val.lower() in {"require", "verify-full", "verify-ca"}:
                     if not has_ssl:
-                        cleaned.append(("ssl", "require"))
+                        cleaned.append(("ssl", val.lower()))
                         has_ssl = True
                     continue
                 cleaned.append((key, val))

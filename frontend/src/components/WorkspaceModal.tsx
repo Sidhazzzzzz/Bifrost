@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -40,15 +40,21 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
   const [error, setError] = useState<string | null>(null);
   const [created, setCreated] = useState<CreateWorkspaceResponse | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
+  const verifySeqRef = useRef<number>(0);
 
   useEffect(() => {
-    if (!open) return;
+    verifySeqRef.current += 1;
+    if (!open) {
+      setCreating(false);
+      return;
+    }
     setStep("form");
     setMode("create");
     setName("");
     setExistingKey("");
     setExistingLabel("");
     setPersistLocal(false);
+    setCreating(false);
     setError(null);
     setCreated(null);
     setCopied(false);
@@ -78,10 +84,12 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
         setError("Invalid key format. Expected bf_live_<8 hex>_<32 hex>.");
         return;
       }
+      const seq = ++verifySeqRef.current;
       setCreating(true);
       setError(null);
       try {
         const res = await verifyWorkspaceKey(key);
+        if (verifySeqRef.current !== seq) return;
         setWorkspace(
           { tenantId: res.tenant_id, name: label, apiKey: key },
           persistLocal
@@ -89,11 +97,14 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
         toast(`Connected to workspace "${label}"`, "success");
         onClose();
       } catch (err) {
+        if (verifySeqRef.current !== seq) return;
         const msg = err instanceof Error ? err.message : "Failed to verify workspace key";
         setError(msg);
         toast(msg, "error");
       } finally {
-        setCreating(false);
+        if (verifySeqRef.current === seq) {
+          setCreating(false);
+        }
       }
       return;
     }
@@ -136,6 +147,8 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
   };
 
   const handleResetSandbox = () => {
+    verifySeqRef.current += 1;
+    setCreating(false);
     resetToSandbox();
     toast("Switched back to Sandbox · Public Demo", "success");
     onClose();
@@ -209,7 +222,11 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
                       {isPrivate && (
                         <button
                           type="button"
-                          onClick={() => setStep("confirm-reset")}
+                          onClick={() => {
+                            verifySeqRef.current += 1;
+                            setCreating(false);
+                            setStep("confirm-reset");
+                          }}
                           className="ml-auto inline-flex shrink-0 items-center gap-1 rounded border border-hairline px-2 py-0.5 text-[10px] text-ink-muted transition-colors hover:border-amber-500/40 hover:text-amber-700 dark:hover:text-amber-400"
                         >
                           <RotateCcw className="h-2.5 w-2.5" />

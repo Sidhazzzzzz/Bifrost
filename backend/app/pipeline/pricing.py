@@ -79,10 +79,28 @@ def infer_provider(model: str) -> str:
     return "openai"
 
 
+# Historical models retained strictly for classifying/pricing legacy RequestLog traces.
+_LEGACY_PRICING: dict[str, ModelPricing] = {
+    "claude-3-5-sonnet": ModelPricing(
+        "claude-3-5-sonnet", "anthropic", "frontier", 3.00, 15.00, "cl100k_base"
+    ),
+    "claude-3-5-haiku": ModelPricing(
+        "claude-3-5-haiku", "anthropic", "fast", 0.80, 4.00, "cl100k_base"
+    ),
+}
+_SORTED_LEGACY_KEYS: tuple[str, ...] = tuple(
+    sorted(_LEGACY_PRICING.keys(), key=len, reverse=True)
+)
+
+
 def get_model_pricing(model: str) -> ModelPricing:
     matched = match_registered_model(model)
     if matched is not None:
         return matched
+    lower = model.lower()
+    for key in _SORTED_LEGACY_KEYS:
+        if lower == key or lower.startswith(f"{key}-") or lower.startswith(f"{key}@"):
+            return _LEGACY_PRICING[key]
     provider = infer_provider(model)
     return ModelPricing(
         model=model,
