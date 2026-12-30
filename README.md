@@ -1,245 +1,171 @@
 <div align="center">
 
-<img src="frontend/public/logo.png" alt="Bifrost" width="72" />
+<img src="frontend/public/logo.png" alt="Bifrost" width="68" />
 
 <h1>Bifrost</h1>
 
-<p><strong>OpenAI-compatible LLM routing gateway with 2-tier semantic caching, PII redaction, and an ONNX complexity router.</strong></p>
+<p>OpenAI-compatible LLM routing gateway with PII redaction, L1/L2 semantic caching, token compression, and ONNX complexity routing.</p>
 
 <p>
-  <img src="https://img.shields.io/badge/tests-120%2F120%20passing-10b981?style=flat-square" alt="Tests: 120/120 passing" />
-  <img src="https://img.shields.io/badge/python-3.12%2B-3776ab?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" />
-  <img src="https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
-  <img src="https://img.shields.io/badge/React%2018-TypeScript-3178c6?style=flat-square&logo=react&logoColor=white" alt="React 18 + TypeScript" />
-  <img src="https://img.shields.io/badge/ONNX%20Runtime-~5.5%20KB-005ced?style=flat-square&logo=onnx&logoColor=white" alt="ONNX Runtime" />
-  <img src="https://img.shields.io/badge/license-MIT-52525b?style=flat-square" alt="MIT License" />
+  <a href="https://bifrost-eot.pages.dev/"><img src="https://img.shields.io/badge/Live%20Demo-bifrost--eot.pages.dev-10b981?style=flat-square" alt="Live Demo" /></a>
+  <a href="https://github.com/Sidhazzzzzz/Bifrost/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Sidhazzzzzz/Bifrost/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
+  <a href="https://github.com/Sidhazzzzzz/Bifrost/releases"><img src="https://img.shields.io/badge/release-v2.0.0-3776ab?style=flat-square" alt="Release v2.0.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-52525b?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p>
-  <!-- Replace with Cloudflare Pages URL -->
-  <a href="#">Live Demo</a> &middot;
-  <a href="#quickstart">Quickstart</a> &middot;
+  <a href="https://bifrost-eot.pages.dev/">Live Demo</a> &middot;
   <a href="#architecture">Architecture</a> &middot;
   <a href="#benchmarks">Benchmarks</a> &middot;
-  <a href="#security-architecture">Security</a>
+  <a href="#self-hosting">Self-Host</a>
 </p>
 
 </div>
 
-| **55.3%** | **13.7 ms** | **36.0%** | **12/12** |
-| :---: | :---: | :---: | :---: |
-| Simulated Cost Reduction | P50 Gateway Overhead | L1+L2 Cache Hit Rate | Synthetic PII Recall |
+<img src="docs/assets/dashboard-preview.png" alt="Bifrost dashboard preview showing LLM routing telemetry, semantic cache hits, and live request tracing" width="100%" />
 
-<!--
-<p align="center">
-  <img src="docs/screenshots/playground.png" alt="Bifrost Playground" width="49%" />
-  <img src="docs/screenshots/overview.png" alt="Bifrost Overview and Traces" width="49%" />
-</p>
--->
+---
 
-<sub>Screenshots pending live deployment. Four console views: <strong>Playground</strong>, <strong>Overview</strong>, <strong>Traces</strong>, and <strong>API Keys</strong>.</sub>
+## 5-Second Drop-In
+
+Swap `base_url` and pass a Bifrost virtual key (`bf_live_*` for a private workspace, or `bf_sandbox` for the zero-spend demo):
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://bifrost-gateway-ybts.onrender.com/v1",
+    api_key="bf_live_your_virtual_key",  # or "bf_sandbox"
+)
+
+resp = client.chat.completions.create(
+    model="gpt-4o",
+    messages=[{"role": "user", "content": "Explain consistent hashing in 3 bullets."}],
+    extra_headers={"X-Bifrost-Profile": "balanced"},
+)
+print(resp.choices[0].message.content)
+```
+
+Optional request headers:
+
+| Header | Purpose |
+| :--- | :--- |
+| `X-Provider-Key` | BYOK upstream key (held in RAM only, scrubbed from logs) |
+| `X-Upstream-URL` | Custom OpenAI-compatible base URL (SSRF-validated + DNS-pinned) |
+| `X-Bifrost-Profile` | `quality`, `balanced`, `eco`, or `aggressive` |
+| `X-Bifrost-Cache-Bypass` | Set `true` to skip L1/L2 cache lookup |
+| `X-Bifrost-Route` | Set `pinned` to force the requested model and disable auto-routing |
+
+Every response emits `X-Bifrost-*` telemetry headers (`Trace-Id`, `Mode`, `Cache`, `Similarity`, `Model-Served`, `Tokens-Saved`, `Cost-Saved-Usd`, `Overhead-Ms`, `Redactions`, `Complexity-Score`, `Escalated`).
 
 ---
 
 ## Architecture
 
+Each `POST /v1/chat/completions` request executes a linear pipeline inside FastAPI (`backend/app/routes/proxy.py`). Routing runs before compression so the ONNX classifier scores the unmutated prompt and reuses the `bge-small` embedding generated during the cache miss.
+
 ```mermaid
-flowchart TD
-    Client["OpenAI SDK / App"] --> G1
-
-    subgraph S1["1. Ingress & Guardrails"]
-        G1["Auth & Limits"]
-        G2["PII Redactor"]
-        G1 --> G2
-    end
-
-    subgraph S2["2. 2-Tier Cache"]
-        C1{"L1 Redis / L2 Cosine"}
-    end
-
-    subgraph S3["3. Router & Compression"]
-        R1["ONNX Router"]
-        R2["Safe Compressor"]
-        R1 --> R2
-    end
-
-    subgraph S4["4. Upstream & Telemetry"]
-        U1["Circuit Breaker"]
-        U2["Sandbox / Live BYOK"]
-        U3[("Postgres + Redis")]
-        U1 --> U2
-    end
-
-    Resp["Response / SSE Replay"]
-
-    G2 --> C1
-    C1 -- "Hit" --> Resp
-    C1 -- "Miss" --> R1
-    R2 --> U1
-    U2 --> Resp
-    U2 -. "Async Log & Cache" .-> U3
+flowchart LR
+    Req["Request"] --> Guard["PII Redaction<br/>(keys, JWTs, PII)"]
+    Guard --> Cache{"L1 Exact / L2 Semantic<br/>(bge-small-en-v1.5 + Redis)"}
+    Cache -- "Hit" --> Resp["Response / SSE"]
+    Cache -- "Miss" --> Router["ONNX Router<br/>(Fast vs Frontier)"]
+    Router --> Compress["Token Compression"]
+    Compress --> Upstream["Upstream Provider<br/>(Circuit Breaker)"]
+    Upstream --> Resp
+    Upstream -. "Async write" .-> DB[("Telemetry<br/>(Neon PostgreSQL)")]
 ```
 
----
-
-## Core Capabilities
-
-| Capability | Implementation | Key Spec |
-| :--- | :--- | :--- |
-| **2-Tier Semantic Caching** | Redis L1 exact + `fastembed` (`BAAI/bge-small-en-v1.5`) L2 cosine | 1,000-entry global LRU ring, Redis `MGET` hydration |
-| **ONNX Complexity Router** | `router.onnx` L2 logistic (384-d + 6 structural features) | `~5.5 KB` (`5,466` B), 4 profiles, `0.08` escalation band, `tools`/`functions` auto-escalate |
-| **BYOK & Virtual Keys** | RAM-only `X-Provider-Key` + SHA-256 `bf_live_*` (`key_hash`) | Log-scrubbed, soft revoke, Redis RPM (fail-open), daily USD caps |
-| **PII & Secret Redaction** | API keys, JWTs, emails, phones, Luhn-valid cards | Linear-time `asyncio.to_thread`, preserves valid tool-call JSON |
-| **SSRF & DNS Pinning** | `http`/`https` only, async DNS resolution | Blocks `not ip.is_global` (loopback, RFC 1918, metadata, CGNAT `100.64.0.0/10`), HTTP/1.1 IP pin |
-| **SSE & Circuit Breakers** | Zero-buffer streaming, per-provider state machine | `OPEN` after 5 failures, `HALF_OPEN` 30s; safe probe release, skips incomplete cache writes |
-
----
-
-## Tech Stack
-
-| Layer | Stack |
-| :--- | :--- |
-| **Backend** | Python `3.12+`, FastAPI, Uvicorn, Pydantic v2, `httpx` (HTTP/2), `structlog`, `tiktoken` |
-| **ML & Routing** | `onnxruntime`, `fastembed` (`BAAI/bge-small-en-v1.5`), NumPy (`scikit-learn` + `skl2onnx` train-only) |
-| **Data & Cache** | PostgreSQL 16 (`asyncpg`), SQLite (`aiosqlite` tests), SQLAlchemy async, Redis 7 |
-| **Frontend** | React 18, TypeScript, Vite, Tailwind CSS, `motion/react`, Recharts, Lucide |
-| **Infra & Deploy** | Docker Compose, GitHub Actions CI, Render (`render.yaml`), Cloudflare Pages (`WEB_CONCURRENCY=1`) |
-
----
-
-## Quickstart
-
-```bash
-# 1. Start backend, Postgres 16, and Redis 7
-docker compose up -d --build
-
-# 2. Configure and start the React dashboard
-cd frontend && cp .env.example .env && npm install && npm run dev
-```
-
-Point any OpenAI SDK client at `http://localhost:8000/v1` (dashboard at `http://localhost:5173`):
-
-```python
-from openai import OpenAI
-
-client = OpenAI(base_url="http://localhost:8000/v1", api_key="bf_sandbox")
-resp = client.chat.completions.create(
-    model="gpt-4o",
-    messages=[{"role": "user", "content": "What is the capital of France?"}],
-    extra_headers={"X-Bifrost-Profile": "balanced"},
-)
-```
-
-<details>
-<summary><strong>Request &amp; Response Telemetry Headers</strong></summary>
-
-| Request Header | Purpose |
-| :--- | :--- |
-| `X-Provider-Key` | Optional BYOK API key (kept in RAM only, scrubbed from logs). |
-| `X-Upstream-URL` | Optional OpenAI-compatible base URL (SSRF-validated + DNS-pinned). |
-| `X-Bifrost-Profile` | Routing/compression profile: `quality`, `balanced`, `eco`, or `aggressive`. |
-| `X-Bifrost-Cache-Bypass` | Set to `true` to skip L1/L2 cache lookup. |
-| `X-Bifrost-Route` | Set to `pinned` to disable auto-routing and force the requested model. |
-
-| Response Header | Description |
-| :--- | :--- |
-| `X-Bifrost-Trace-Id` | Unique trace identifier stored in Postgres. |
-| `X-Bifrost-Mode` | Execution mode (`sandbox` or `live`). |
-| `X-Bifrost-Cache` | Cache outcome (`L1_EXACT`, `L2_SEMANTIC`, or `MISS`). |
-| `X-Bifrost-Similarity` | Cosine similarity score on cache hit. |
-| `X-Bifrost-Model-Served` | Actual model selected (`fast` or `frontier` tier). |
-| `X-Bifrost-Tokens-Saved` | Input tokens avoided via cache hits and/or compression. |
-| `X-Bifrost-Cost-Saved-Usd` | Estimated USD saved vs. unrouted requested-model baseline. |
-| `X-Bifrost-Overhead-Ms` | Gateway pipeline overhead in milliseconds. |
-| `X-Bifrost-Redactions` | Count of PII/secret spans redacted. |
-| `X-Bifrost-Complexity-Score` | ONNX router complexity score (`0.00–1.00`). |
-| `X-Bifrost-Escalated` | Whether the request escalated to the frontier tier. |
-
-</details>
-
-<details>
-<summary><strong>Production Deployment</strong></summary>
-
-1. **Database & Cache:** Provision Postgres (Neon/Supabase) with `postgresql+asyncpg://...` and Redis (Upstash) with `rediss://...`.
-2. **Backend (Render):** Deploy with [render.yaml](render.yaml). Builds `backend/Dockerfile` with `PRELOAD_MODELS=true` (pre-warming `BAAI/bge-small-en-v1.5`, `o200k_base`, and `cl100k_base` into `/app/.cache`), pins `WEB_CONCURRENCY=1`, and checks `/health/live` (`GET` and `HEAD`). Set `DATABASE_URL`, `REDIS_URL`, and `CORS_ORIGINS` (e.g., `["https://your-app.pages.dev"]`). `ADMIN_API_KEY` auto-generates.
-3. **Frontend (Cloudflare Pages):** Root `frontend/`, build command `npm run build`, output directory `dist`, `VITE_API_BASE_URL` set to your Render URL. Security headers are included via [frontend/public/_headers](frontend/public/_headers).
-
-</details>
+- **Guard & Redaction:** Enforces 2 MB body cap, SHA-256 virtual key auth (`bf_live_*`), Redis RPM rate limits, atomic Lua daily budget reservations, SSRF blocking (`not ip.is_global`) with HTTP/1.1 IP pinning, and linear-time redaction offloaded via `asyncio.to_thread` (preserves valid tool-call JSON).
+- **L1 / L2 Cache:** Scoped by tenant, mode, upstream host, model, profile, system prompt hash, and sampling params. Exact SHA-256 matches hit Redis L1; semantic misses compare normalized `BAAI/bge-small-en-v1.5` (384-d) vectors against a 1,000-entry global LRU ring backed by Redis (`MGET` hydration).
+- **ONNX Complexity Router:** `router.onnx` (`5,466` B) evaluates the 384-d embedding plus 6 structural features with `LogisticRegression(C=0.25)` and 4 profile thresholds (`quality=0.25`, `balanced=0.50`, `eco=0.72`, `aggressive=0.80`). Auto-escalates when `tools`/`functions` are present or within the `0.08` confidence margin.
+- **Safe Compression:** Trims boilerplate without mutating code blocks, URLs, JSON payloads, or `role: "tool"` history.
+- **Upstream & Telemetry:** Zero-buffer SSE pass-through with per-provider circuit breakers (`OPEN` after 5 failures, `HALF_OPEN` after 30s). Writes traces and daily aggregates asynchronously to PostgreSQL (Neon in production, `postgres:16-alpine` locally).
 
 ---
 
 ## Benchmarks
 
-Measured against `http://backend:8000` via `python backend/benchmarks/run_benchmark.py --url http://backend:8000` (`balanced` profile, `gpt-4o` baseline, `fastembed`, sandbox mode). Raw output: [results.json](backend/benchmarks/results.json).
+### End-to-End Gateway (`backend/benchmarks/results.json`)
 
-| Metric | Result |
+Run via `python backend/benchmarks/run_benchmark.py --url http://backend:8000` (100 deterministic requests, `balanced` profile, `gpt-4o` baseline, `fastembed`, sandbox mode, local Docker Compose):
+
+| Metric | Measured Result |
 | :--- | :--- |
-| L1 Exact Cache Hits | **20** (**20.0%** overall, **100.0%** repeat recall) |
-| L2 Semantic Cache Hits | **16** (**16.0%** overall, **88.9%** paraphrase recall) |
-| Total Cache Hit Rate | **36.0%** (64 misses) |
-| Routing Split (on 64 misses) | **27** Fast (**42.2%**) / **37** Frontier (**57.8%**), **2** escalated via confidence band |
-| Input Token Reduction | **1,149 / 4,316** (**26.6%**) — combined cache hits + compression |
-| Simulated Cost Reduction | **\$0.030728** saved (**\$0.024882** vs. **\$0.055610** baseline, **55.3%**) |
-| Gateway Overhead (Mean / P50 / P95 / P99) | **18.15 ms** / **13.72 ms** / **48.36 ms** / **59.42 ms** |
-| Synthetic PII Redaction Recall | **12/12 (100.0%)** on injected test fixtures |
+| L1 exact cache hits | `20` (`20.0%` overall, `100.0%` repeat recall) |
+| L2 semantic cache hits | `16` (`16.0%` overall, `88.89%` paraphrase recall) |
+| Total cache hit rate | `36.0%` (`64` misses) |
+| Routing split (64 misses) | `27` fast (`42.19%`) / `37` frontier (`57.81%`), `2` escalated |
+| Input token reduction (cache + compression) | `1,149 / 4,316` (`26.62%`) |
+| Simulated cost reduction (vs. `gpt-4o`) | `$0.030728` saved (`$0.024882` vs. `$0.055610`, `55.26%`) |
+| Gateway overhead (mean / p50 / p95 / p99) | `18.15 ms` / `13.72 ms` / `48.36 ms` / `59.42 ms` |
+| Synthetic PII redaction recall | `12 / 12` (`100.0%`) |
 
-<details>
-<summary><strong>Methodology &amp; Limitations</strong></summary>
+### ONNX Complexity Router (`backend/app/ml/router_meta.json`)
 
-- **Synthetic workload:** 100 deterministic requests (18 simple QA, 16 complex reasoning/design, 16 verbose boilerplate prompts, 20 exact repeats, 18 close paraphrases, and 12 prompts with synthetic PII/secret fixtures). Real production traffic distribution will vary substantially.
-- **Combined token reduction:** `X-Bifrost-Tokens-Saved` counts full `tokens_in_orig` avoided on L1/L2 cache hits **plus** prompt tokens trimmed by the compressor on misses, so **26.6%** (`1,149 / 4,316`) reflects both stages together rather than compression alone.
-- **Simulated pricing:** Cost reduction compares served tier/cache pricing against an unrouted `gpt-4o` baseline in sandbox mode — no live LLM provider API calls or spend occurred.
-- **Local latency:** Overhead timings were measured over local Docker Compose networking (`http://backend:8000`) with Postgres 16 and Redis 7 on the same host; WAN/managed-cloud DB and Redis round-trips add latency.
-- **Redaction scope:** Recall (`12/12`) covers only the 12 injected synthetic fixtures (API keys, JWT, email, phone, Luhn-valid card); false-positive precision on benign text is not benchmarked.
-- **Memory profile:** Single worker (`WEB_CONCURRENCY=1`), `fastembed` with `threads=2`, `~5.5 KB` ONNX artifact, and 1,000-entry global L2 ring buffer. Peak container RSS has not yet been benchmarked via `docker stats`.
+Trained via `backend/ml/train_router.py` on `624` balanced prompts (`304` unique source groups, `493` train / `131` held-out test using `GroupShuffleSplit` + 5-fold `StratifiedGroupKFold`):
 
-</details>
+| Model | 5-Fold Group CV F1 | Test Acc | Precision | Recall | F1 | ROC-AUC | Brier | Size |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| ONNX logistic (`bge-small` + 6 features) | `0.9168 ± 0.0266` | `0.9313` | `0.9577` | `0.9189` | `0.9379` | `0.9877` | `0.0491` | `5,466 B` |
+| Rule-based structural baseline | — | `0.9084` | `0.9697` | `0.8649` | `0.9143` | — | — | `0 B` |
 
-<details>
-<summary><strong>ONNX Complexity Router Metrics (<code>router_meta.json</code>)</strong></summary>
-
-Trained via [train_router.py](backend/ml/train_router.py) on **624 balanced prompts** across **304 unique source groups** (312 `fast` / 312 `frontier`, including 144 ambiguous boundary prompts) using `BAAI/bge-small-en-v1.5` (384-d, unscaled unit-norm) + 6 standardized structural features (390-d total) with `LogisticRegression(C=0.25)` (no post-hoc calibrator fitted). Grouped with `GroupShuffleSplit(80/20)` and 5-fold `StratifiedGroupKFold` for zero template leakage. Artifact: [router.onnx](backend/app/ml/router.onnx) (`5,466` bytes, ORT max abs diff `1.8e-07` in [router_meta.json](backend/app/ml/router_meta.json)).
-
-| Model (493 train / 131 test: 57 fast, 74 frontier) | 5-Fold Group CV F1 | Test Acc | Precision | Recall | F1 | ROC-AUC | Brier | Size |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| L2-regularized ONNX logistic router | 0.9168 ± 0.0266 | 0.9313 | 0.9577 | 0.9189 | 0.9379 | 0.9877 | 0.0491 | ~5.5 KB |
-| Rule-based structural baseline\* | — | 0.9084 | 0.9697 | 0.8649 | 0.9143 | — | — | 0 B |
-
-<sub>\*Predicts `frontier` when `has_code_block >= 1.0 or reasoning_keyword_density >= 0.35 or norm_token_count >= 0.06`. On the same 131-sample grouped split, adding `bge-small` embeddings + L2 logistic regression improves accuracy by `+0.0229`, recall by `+0.0540`, and F1 by `+0.0236`.</sub>
-
-- **Probability quantiles (held-out grouped test):** `min=0.037`, `p25=0.151`, `p50=0.716`, `p75=0.982`, `max=1.000`.
-- **Profile thresholds:** `quality=0.25`, `balanced=0.50`, `eco=0.72`, `aggressive=0.80` (with a `0.08` low-confidence escalation band and automatic escalation when `tools` or legacy `functions` are present).
-- These metrics reflect a curated synthetic prompt dataset rather than production traffic guarantees.
-
-</details>
+<sub>Caveats: benchmark workload is synthetic (18 QA, 16 reasoning/design, 16 verbose, 20 exact repeats, 18 paraphrases, 12 injected PII fixtures) measured in sandbox mode on local Docker networking. Token reduction combines full prompt avoidance on cache hits with compression on misses. Production hit rates, cost savings, and WAN latencies will differ. PII false-positive precision is not benchmarked.</sub>
 
 ---
 
-<a id="security-architecture"></a>
-## Security & Verification
+## Self-Hosting
 
-<details>
-<summary><strong>OWASP Hardening &amp; Tenant Isolation</strong></summary>
-
-- **Security Headers & CORS:** Pure ASGI middleware sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`, and strict API `Content-Security-Policy` on JSON responses. Explicit CORS method/header allowlists, `--no-server-header` on Uvicorn, and a 2 MB request body cap (`413`).
-- **Tenant & Workspace Isolation:** Every cache key scopes on `(tenant_id, mode, upstream_host, model_requested, profile, system_prompt_hash, sampling_params)`. Anonymous sandbox mode is read-only for keys, omits prompt previews on trace reads, and rate-limits by client IP. Self-serve **Private Workspaces** (`POST /api/workspaces`, IP rate-limited at 5/min) provision isolated `bf_live_*` tenants with `owner` vs. `member` key RBAC and atomic key rotation (`POST /api/keys/{key_id}/rotate`).
-- **Safe Compression & Budget Settlement:** Never mutates code blocks, URLs, JSON payloads, or `role: "tool"` history. Atomic Lua-script Redis budget reservations reconcile against actual spend on completion and abort.
-
-</details>
+### Local Stack (Docker Compose)
 
 ```bash
-docker compose exec -T backend pytest           # Backend tests (120)
-docker compose exec -T backend ruff check .     # Backend lint
-cd frontend && npm run build                    # Frontend type-check & build
+git clone https://github.com/Sidhazzzzzz/Bifrost.git
+cd Bifrost
+
+# Start FastAPI gateway (:8000), PostgreSQL 16, and Redis 7
+docker compose up -d --build
+
+# Optional: start the React dashboard (:5173)
+cd frontend && cp .env.example .env && npm install && npm run dev
 ```
 
-```text
-backend/             FastAPI gateway, pipeline, SQLAlchemy models, ONNX trainer (ml/), benchmarks/, tests/
-frontend/            React 18 + TypeScript + Vite + Tailwind observability console
-docker-compose.yml   Local stack (backend, postgres:16-alpine, redis:7-alpine)
-render.yaml          Render Docker Blueprint (single-worker deployment)
+Verify and run checks:
+
+```bash
+curl http://127.0.0.1:8000/health/ready
+docker compose exec -T backend pytest
+docker compose exec -T backend ruff check .
+npm --prefix frontend run build
 ```
+
+### Environment Variables
+
+| Variable | Scope | Default / Example | Required | Notes |
+| :--- | :--- | :--- | :---: | :--- |
+| `DATABASE_URL` | Backend | `postgresql+asyncpg://bifrost:bifrost@postgres:5432/bifrost` | Yes | Normalizes `postgres://`, `postgresql://`, and `sslmode` for `asyncpg` (Neon-compatible). |
+| `REDIS_URL` | Backend | `redis://redis:6379/0` | Yes | Supports `rediss://` TLS (Upstash-compatible). Fails open on outage. |
+| `CORS_ORIGINS` | Backend | `["http://localhost:3000","http://localhost:5173"]` | Yes | JSON array or comma-separated origin list. |
+| `ENV` | Backend | `development` | No | `development`, `staging`, `production`, or `test`. |
+| `SANDBOX_MODE` | Backend | `true` | No | Enables deterministic zero-spend mock replies when `X-Provider-Key` is omitted. |
+| `ADMIN_API_KEY` | Backend | `""` | Prod | Bearer token for cross-tenant admin/audit access (auto-generated in `render.yaml`). |
+| `LOG_LEVEL` | Backend | `INFO` | No | `DEBUG`, `INFO`, `WARNING`, or `ERROR`. |
+| `TRUST_CF_HEADERS` | Backend | `false` | No | Trust `CF-Connecting-IP` / `True-Client-IP` behind Cloudflare. |
+| `POSTGRES_USER` | Compose | `bifrost` | No | Used by `postgres:16-alpine` and composed `DATABASE_URL`. |
+| `POSTGRES_PASSWORD` | Compose | `bifrost` | Prod | Change from default outside local dev. |
+| `POSTGRES_DB` | Compose | `bifrost` | No | Initial PostgreSQL database name. |
+| `VITE_API_BASE_URL` | Frontend | `http://localhost:8000` | Yes | Gateway base URL with no trailing slash. |
+
+Production deployment uses `render.yaml` (single-worker Docker container with `PRELOAD_MODELS=true`) for the backend, Neon for PostgreSQL, Upstash for Redis, and Cloudflare Pages for `frontend/` (`npm run build`, output `dist`).
 
 ---
 
-<sub>Released under the <a href="LICENSE">MIT License</a>.</sub>
+## Repository Layout
+
+```text
+backend/        FastAPI proxy, pipeline, DB models, ONNX trainer (ml/), benchmarks/, tests/
+frontend/       React 18 + TypeScript + Vite + Tailwind observability dashboard
+render.yaml     Render Blueprint for single-worker backend deployment
+docker-compose.yml
+```
+
+MIT License — see [LICENSE](LICENSE).
