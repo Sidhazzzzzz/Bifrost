@@ -436,7 +436,30 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
           </div>
 
           <div className="h-60 w-full">
-            {chartData.length === 0 ? (
+            {loading && chartData.length === 0 ? (
+              <div
+                aria-hidden="true"
+                className="flex h-full flex-col justify-end gap-3 border border-hairline/60 bg-surface/40 p-4"
+              >
+                <div className="flex h-full items-end gap-2">
+                  {[32, 54, 41, 68, 49, 76, 62, 84, 58, 72, 46, 65].map((h, i) => (
+                    <div
+                      key={i}
+                      style={{ height: `${h}%` }}
+                      className="flex-1 animate-pulse rounded-t-sm bg-zinc-200/70 dark:bg-white/[0.05]"
+                    />
+                  ))}
+                </div>
+                <div className="flex justify-between gap-2">
+                  {[0, 1, 2, 3, 4].map((i) => (
+                    <div
+                      key={i}
+                      className="h-2.5 w-10 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]"
+                    />
+                  ))}
+                </div>
+              </div>
+            ) : chartData.length === 0 ? (
               <div className="flex h-full items-center justify-center border border-dashed border-hairline font-mono text-xs text-ink-faint">
                 No traffic recorded in this window.
               </div>
@@ -501,7 +524,28 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
           </div>
 
           <div className="h-60 w-full">
-            {chartData.length === 0 ? (
+            {loading && chartData.length === 0 ? (
+              <div
+                aria-hidden="true"
+                className="flex h-full flex-col justify-between border border-hairline/60 bg-surface/40 p-4"
+              >
+                <div className="flex flex-1 flex-col justify-around gap-3">
+                  <div className="h-px w-full bg-hairline" />
+                  <div className="h-10 w-full animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                  <div className="h-px w-full bg-hairline" />
+                  <div className="h-6 w-4/5 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                  <div className="h-px w-full bg-hairline" />
+                </div>
+                <div className="mt-3 flex justify-between gap-2">
+                  {[0, 1, 2, 3].map((i) => (
+                    <div
+                      key={i}
+                      className="h-2.5 w-9 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]"
+                    />
+                  ))}
+                </div>
+              </div>
+            ) : chartData.length === 0 ? (
               <div className="flex h-full items-center justify-center border border-dashed border-hairline font-mono text-xs text-ink-faint">
                 No savings recorded yet.
               </div>

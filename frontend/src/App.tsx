@@ -8,6 +8,7 @@ import { ConnectModal } from "./components/ConnectModal";
 import { WorkspaceModal } from "./components/WorkspaceModal";
 import { CommandPalette } from "./components/CommandPalette";
 import { Walkthrough } from "./components/Walkthrough";
+import { SplashIntro } from "./components/SplashIntro";
 import { NotFoundPage } from "./pages/NotFoundPage";
 
 const OverviewPage = lazy(() =>
@@ -45,8 +46,41 @@ function parseHash(): RouteState {
 
 function PageFallback() {
   return (
-    <div className="flex min-h-[40vh] items-center justify-center px-6 py-12 font-mono text-xs text-ink-faint">
-      Loading view…
+    <div className="flex flex-col" aria-busy="true" aria-label="Loading view">
+      {/* Header bar shimmer */}
+      <div className="mb-5 flex items-center justify-between gap-4 border-b border-hairline px-5 pb-4 pt-5 lg:px-7">
+        <div className="space-y-2">
+          <div className="h-5 w-28 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+          <div className="h-3 w-48 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+        </div>
+        <div className="flex items-center gap-2">
+          <div className="h-7 w-24 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+          <div className="h-7 w-20 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+        </div>
+      </div>
+
+      {/* 4-column KPI shimmer strip */}
+      <div className="grid grid-cols-1 divide-y divide-hairline border-y border-hairline bg-surface sm:grid-cols-2 sm:divide-x sm:divide-y-0 xl:grid-cols-4">
+        {[0, 1, 2, 3].map((i) => (
+          <div key={i} className="space-y-3 px-5 py-4 lg:px-6">
+            <div className="h-3 w-24 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+            <div className="h-7 w-20 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+            <div className="h-3 w-32 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+          </div>
+        ))}
+      </div>
+
+      {/* Content block shimmer */}
+      <div className="grid grid-cols-1 divide-y divide-hairline border-b border-hairline lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)] lg:divide-x lg:divide-y-0">
+        <div className="px-5 py-5 lg:px-7">
+          <div className="mb-4 h-4 w-36 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+          <div className="h-60 w-full animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+        </div>
+        <div className="px-5 py-5 lg:px-7">
+          <div className="mb-4 h-4 w-28 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+          <div className="h-60 w-full animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+        </div>
+      </div>
     </div>
   );
 }
@@ -145,6 +179,7 @@ export function App() {
 
   return (
     <div className="flex min-h-screen bg-canvas text-ink">
+      <SplashIntro />
       <Sidebar
         activeTab={route.tab}
         onSelect={handleSelect}
