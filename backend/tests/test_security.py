@@ -920,6 +920,18 @@ async def test_effective_budget_cap_and_atomic_redis_reservation(
             "postgresql+asyncpg://user:pass@db.example.com/bifrost?ssl=verify-ca",
         ),
         (
+            "postgresql://user:pass@db.example.com/bifrost?sslmode=prefer",
+            "postgresql+asyncpg://user:pass@db.example.com/bifrost?ssl=prefer",
+        ),
+        (
+            "postgresql://user:pass@db.example.com/bifrost?sslmode=allow",
+            "postgresql+asyncpg://user:pass@db.example.com/bifrost?ssl=allow",
+        ),
+        (
+            "postgresql://user:pass@db.example.com/bifrost?sslmode=disable",
+            "postgresql+asyncpg://user:pass@db.example.com/bifrost?ssl=disable",
+        ),
+        (
             "sqlite+aiosqlite:///./bifrost.db",
             "sqlite+aiosqlite:///./bifrost.db",
         ),
@@ -928,3 +940,54 @@ async def test_effective_budget_cap_and_atomic_redis_reservation(
 def test_database_url_normalization(raw_url: str, expected: str) -> None:
     cfg = Settings(_env_file=None, DATABASE_URL=raw_url)
     assert cfg.DATABASE_URL == expected
+
+
+def test_asyncpg_verify_ssl_uses_system_ca_context() -> None:
+    import ssl
+
+    from app.db.session import _asyncpg_ssl_connect_args
+
+    full_args = _asyncpg_ssl_connect_args(
+        "postgresql+asyncpg://u:p@ep-demo.neon.tech/neondb?ssl=verify-full"
+    )
+    assert isinstance(full_args["ssl"], ssl.SSLContext)
+    assert full_args["ssl"].check_hostname is True
+    assert full_args["ssl"].verify_mode == ssl.CERT_REQUIRED
+
+    ca_args = _asyncpg_ssl_connect_args(
+        "postgresql+asyncpg://u:p@ep-demo.neon.tech/neondb?ssl=verify-ca"
+    )
+    assert isinstance(ca_args["ssl"], ssl.SSLContext)
+    assert ca_args["ssl"].check_hostname is False
+    assert ca_args["ssl"].verify_mode == ssl.CERT_REQUIRED
+
+    assert (
+        _asyncpg_ssl_connect_args(
+            "postgresql+asyncpg://u:p@ep-demo.neon.tech/neondb?ssl=require"
+        )
+        == {}
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw_origins", "expected"),
+    [
+        (
+            " https://bifrost.pages.dev/ , http://localhost:5173/ , ",
+            ["https://bifrost.pages.dev", "http://localhost:5173"],
+        ),
+        (
+            '["https://bifrost.pages.dev/", " http://localhost:5173 "]',
+            ["https://bifrost.pages.dev", "http://localhost:5173"],
+        ),
+        (
+            ["https://bifrost.pages.dev///", ""],
+            ["https://bifrost.pages.dev"],
+        ),
+    ],
+)
+def test_cors_origins_trims_whitespace_and_slashes(
+    raw_origins: object, expected: list[str]
+) -> None:
+    cfg = Settings(_env_file=None, CORS_ORIGINS=raw_origins)  # type: ignore[arg-type]
+    assert cfg.CORS_ORIGINS == expected

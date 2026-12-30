@@ -189,11 +189,13 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
 
   return (
     <div className="flex flex-col">
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline px-5 py-3.5 lg:px-7">
+      <header className="mb-5 flex flex-wrap items-center justify-between gap-4 border-b border-zinc-200 px-5 pb-4 pt-5 dark:border-white/[0.08] lg:px-7">
         <div>
-          <h1 className="text-base font-semibold tracking-tight text-ink">Traces</h1>
-          <p className="text-xs text-ink-muted">
-            Inspect gateway latency waterfalls, routing transitions, and compression diffs.
+          <h1 className="text-lg font-medium tracking-[-0.02em] text-zinc-900 dark:text-zinc-100">
+            Traces
+          </h1>
+          <p className="mt-0.5 text-xs text-zinc-500">
+            Routing, cache, and redaction logs.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -222,7 +224,7 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
       {/* Single-Row Log Explorer Filter Toolbar */}
       <div
         data-tour="traces-filters"
-        className="flex flex-wrap items-center gap-2.5 border-b border-hairline bg-surface px-5 py-2.5 lg:px-7"
+        className="flex flex-wrap items-center gap-2.5 border-y border-hairline bg-surface px-5 py-2.5 lg:px-7"
       >
         {/* Search by Trace ID / Model */}
         <div className="relative min-w-[200px] flex-1 max-w-xs">
@@ -336,27 +338,72 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
 
       {/* High-Density Scannable Log Table */}
       <div data-tour="traces-table" className="overflow-x-auto border-b border-hairline">
-        <table className="w-full min-w-[840px] text-left text-xs">
-          <thead className="border-b border-hairline bg-surface font-mono text-[10px] uppercase tracking-wider text-ink-faint">
-            <tr>
-              <th className="px-5 py-2.5 font-medium lg:pl-7">Time</th>
-              <th className="px-3 py-2.5 font-medium">Trace</th>
-              <th className="px-3 py-2.5 font-medium">Model Transition</th>
-              <th className="px-3 py-2.5 font-medium">Cache</th>
-              <th className="px-3 py-2.5 font-medium">Tokens</th>
-              <th className="px-3 py-2.5 text-right font-medium">Cost Saved</th>
-              <th className="px-3 py-2.5 font-medium">Overhead</th>
-              <th className="px-5 py-2.5 text-right font-medium lg:pr-7">Flags</th>
+        <table className="w-full min-w-[840px] text-left">
+          <thead>
+            <tr className="border-b border-zinc-200 bg-zinc-50/60 dark:border-white/[0.08] dark:bg-white/[0.02]">
+              <th className="px-3.5 py-2.5 pl-5 text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500 lg:pl-7">
+                Time
+              </th>
+              <th className="px-3.5 py-2.5 text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500">
+                Trace
+              </th>
+              <th className="px-3.5 py-2.5 text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500">
+                Model Transition
+              </th>
+              <th className="px-3.5 py-2.5 text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500">
+                Cache
+              </th>
+              <th className="px-3.5 py-2.5 text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500">
+                Tokens
+              </th>
+              <th className="px-3.5 py-2.5 text-right text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500">
+                Cost Saved
+              </th>
+              <th className="px-3.5 py-2.5 text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500">
+                Overhead
+              </th>
+              <th className="px-3.5 py-2.5 pr-5 text-right text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500 lg:pr-7">
+                Flags
+              </th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-hairline">
-            {items.length === 0 ? (
+          <tbody className="divide-y divide-zinc-200/70 dark:divide-white/[0.05]">
+            {loading && items.length === 0 ? (
+              Array.from({ length: 6 }).map((_, i) => (
+                <tr key={`skeleton-${i}`}>
+                  <td className="px-3.5 py-3 pl-5 lg:pl-7">
+                    <div className="h-4 w-14 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                  </td>
+                  <td className="px-3.5 py-3">
+                    <div className="h-4 w-16 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                  </td>
+                  <td className="px-3.5 py-3">
+                    <div className="h-4 w-40 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                  </td>
+                  <td className="px-3.5 py-3">
+                    <div className="h-5 w-20 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                  </td>
+                  <td className="px-3.5 py-3">
+                    <div className="h-4 w-24 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                  </td>
+                  <td className="px-3.5 py-3">
+                    <div className="ml-auto h-4 w-16 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                  </td>
+                  <td className="px-3.5 py-3">
+                    <div className="h-4 w-28 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                  </td>
+                  <td className="px-3.5 py-3 pr-5 lg:pr-7">
+                    <div className="ml-auto h-5 w-10 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                  </td>
+                </tr>
+              ))
+            ) : items.length === 0 ? (
               <tr>
                 <td
                   colSpan={8}
-                  className="px-5 py-12 text-center font-mono text-xs text-ink-faint"
+                  className="px-5 py-12 text-center text-[13px] text-ink-faint"
                 >
-                  {loading ? "Loading traces…" : "No traces match the active filters."}
+                  No traces match the active filters.
                 </td>
               </tr>
             ) : (
@@ -375,20 +422,22 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
                   <tr
                     key={row.trace_id}
                     onClick={() => void openDetail(row)}
-                    className={`cursor-pointer transition-colors hover:bg-subtle ${
-                      selected?.trace_id === row.trace_id ? "bg-subtle" : ""
+                    className={`cursor-pointer transition-colors duration-100 hover:bg-zinc-50 dark:hover:bg-white/[0.02] ${
+                      selected?.trace_id === row.trace_id
+                        ? "bg-zinc-50 dark:bg-white/[0.03]"
+                        : ""
                     }`}
                   >
                     <td
-                      className="whitespace-nowrap px-5 py-2.5 font-mono text-[11px] text-ink-muted lg:pl-7"
+                      className="whitespace-nowrap px-3.5 py-3 pl-5 font-mono text-[12px] tabular-nums text-ink-muted lg:pl-7"
                       title={formatDateTime(row.created_at)}
                     >
                       {formatRelativeTime(row.created_at)}
                     </td>
-                    <td className="px-3 py-2.5 font-mono text-[11px] text-ink-faint">
+                    <td className="px-3.5 py-3 font-mono text-[12px] tabular-nums text-ink-faint">
                       {shortTraceId(row.trace_id)}
                     </td>
-                    <td className="whitespace-nowrap px-3 py-2.5 font-mono text-ink">
+                    <td className="whitespace-nowrap px-3.5 py-3 font-mono text-[13px] text-ink">
                       {changed ? (
                         <span className="inline-flex items-center gap-1.5">
                           <span className="text-ink-faint">{row.model_requested}</span>
@@ -399,29 +448,29 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
                         <span className="font-medium text-ink">{row.model_served}</span>
                       )}
                     </td>
-                    <td className="px-3 py-2.5">
+                    <td className="px-3.5 py-3 text-[13px]">
                       <CacheBadge status={row.cache_status} />
                     </td>
-                    <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px]">
+                    <td className="whitespace-nowrap px-3.5 py-3 font-mono text-[12px] tabular-nums">
                       <span className="inline-flex items-center gap-1 text-ink-muted tabular-nums">
                         <span>{formatNumber(row.tokens_in_orig)}</span>
                         <ArrowRight className="h-2.5 w-2.5 text-ink-faint" />
                         <span className="text-ink">{formatNumber(row.tokens_in_sent)}</span>
                       </span>
                       {savedPct > 0 && (
-                        <span className="ml-1.5 rounded bg-emerald-600/10 px-1 py-0.5 text-[10px] font-medium text-positive dark:bg-emerald-500/10">
+                        <span className="ml-1.5 inline-flex items-center rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-medium leading-none tracking-tight text-emerald-600 ring-1 ring-inset ring-emerald-500/20 dark:text-emerald-400">
                           -{savedPct}%
                         </span>
                       )}
                     </td>
                     <td
-                      className={`metric-num px-3 py-2.5 text-right ${
+                      className={`metric-num px-3.5 py-3 text-right text-[13px] tabular-nums ${
                         row.cost_saved_usd > 0 ? "text-positive font-medium" : "text-ink-faint"
                       }`}
                     >
                       {row.cost_saved_usd > 0 ? formatUsd(row.cost_saved_usd) : "$0.0000"}
                     </td>
-                    <td className="px-3 py-2.5">
+                    <td className="px-3.5 py-3 text-[13px]">
                       <div className="flex items-center gap-2">
                         <div className="h-1.5 w-16 overflow-hidden rounded-full bg-subtle">
                           <div
@@ -434,12 +483,12 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
                             style={{ width: `${latencyPct}%` }}
                           />
                         </div>
-                        <span className="metric-num w-14 text-right text-[11px] text-ink-muted">
+                        <span className="metric-num w-14 text-right text-[12px] tabular-nums text-ink-muted">
                           {formatMs(row.overhead_ms)}
                         </span>
                       </div>
                     </td>
-                    <td className="px-5 py-2.5 text-right lg:pr-7">
+                    <td className="px-3.5 py-3 pr-5 text-right text-[13px] lg:pr-7">
                       <div className="inline-flex items-center gap-1">
                         {row.escalated && <Badge variant="amber">ESC</Badge>}
                         {row.redaction_count > 0 && (
@@ -488,9 +537,9 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              transition={{ duration: 0.16 }}
+              transition={{ duration: 0.14 }}
               onClick={closeDetail}
-              className="absolute inset-0 bg-black/50"
+              className="absolute inset-0 bg-black/50 backdrop-blur-[2px]"
             />
             <motion.aside
               initial={{ x: "100%" }}
@@ -527,7 +576,7 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
                     </button>
                   </div>
                   {/* Latency Pills */}
-                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] tabular-nums">
                     <span className="rounded border border-hairline bg-canvas px-2 py-0.5 text-ink-muted">
                       total <strong className="text-ink">{formatMs(selected.total_ms)}</strong>
                     </span>
@@ -561,7 +610,7 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
                 )}
 
                 {/* Proportional Stage Waterfall (Gantt-style) */}
-                <div className="space-y-3 px-5 py-4">
+                <div className="animate-row-in space-y-3 px-5 py-4">
                   <div className="flex items-center justify-between">
                     <h3 className="font-mono text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
                       Stage Waterfall
@@ -656,7 +705,7 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
                   )}
 
                 {/* Side-by-Side Prompt Compression Diff */}
-                <div className="space-y-2.5 px-5 py-4">
+                <div className="animate-row-in space-y-2.5 px-5 py-4">
                   <div className="flex items-center justify-between">
                     <h3 className="font-mono text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
                       Prompt Compression Diff

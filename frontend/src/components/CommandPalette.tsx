@@ -11,8 +11,8 @@ import {
   Terminal,
   TerminalSquare,
 } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
 import type { NavTab } from "./Sidebar";
+import { isTouchDevice } from "../lib/platform";
 import { useTheme } from "../lib/theme";
 
 interface CommandItem {
@@ -42,6 +42,7 @@ export function CommandPalette({
   onOpenGuide,
 }: CommandPaletteProps) {
   const { theme, toggleTheme } = useTheme();
+  const showShortcuts = !isTouchDevice();
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -107,7 +108,7 @@ export function CommandPalette({
       {
         id: "act-guide",
         label: "Replay Walkthrough",
-        hint: "5-step interactive product tour",
+        hint: "Interactive guide for this view",
         group: "Actions",
         icon: HelpCircle,
         action: onOpenGuide,
@@ -163,31 +164,21 @@ export function CommandPalette({
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [open, filtered, activeIdx, onClose]);
 
-  return (
-    <AnimatePresence>
-      {open && (
-        <div
-          className="fixed inset-0 z-50 flex items-start justify-center px-4 pt-[14vh]"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Command palette"
-        >
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.14 }}
-            onClick={onClose}
-            className="absolute inset-0 bg-black/55"
-          />
+  if (!open) return null;
 
-          <motion.div
-            initial={{ opacity: 0, y: -8, scale: 0.98 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -6, scale: 0.98 }}
-            transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
-            className="relative z-10 w-full max-w-lg overflow-hidden rounded-xl border border-hairline-strong bg-surface shadow-2xl shadow-black/35"
-          >
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center px-4 pt-[14vh]"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Command palette"
+    >
+      <div
+        onClick={onClose}
+        className="animate-backdrop-in absolute inset-0 bg-black/55 backdrop-blur-[2px]"
+      />
+
+      <div className="animate-modal-in relative z-10 w-full max-w-lg overflow-hidden rounded-xl border border-hairline-strong bg-surface shadow-2xl shadow-black/35">
             <div className="flex items-center gap-2.5 border-b border-hairline px-4 py-3">
               <Search className="h-4 w-4 shrink-0 text-ink-faint" />
               <input
@@ -199,7 +190,7 @@ export function CommandPalette({
                 aria-label="Search commands"
                 className="w-full bg-transparent text-sm text-ink placeholder:text-ink-faint outline-none"
               />
-              <kbd className="kbd-cap shrink-0">ESC</kbd>
+              {showShortcuts && <kbd className="kbd-cap hidden shrink-0 sm:inline-flex">ESC</kbd>}
             </div>
 
             <div className="max-h-80 overflow-y-auto p-1.5">
@@ -220,7 +211,7 @@ export function CommandPalette({
                         item.action();
                         onClose();
                       }}
-                      className={`flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left transition-colors focus:outline-none ${
+                      className={`flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left transition-colors duration-100 focus:outline-none ${
                         active ? "bg-subtle text-ink" : "text-ink-muted hover:bg-subtle/60"
                       }`}
                     >
@@ -244,20 +235,20 @@ export function CommandPalette({
               )}
             </div>
 
-            <div className="flex items-center justify-between border-t border-hairline bg-canvas/60 px-4 py-2 font-mono text-[10px] text-ink-faint">
-              <span className="inline-flex items-center gap-1.5">
-                <kbd className="kbd-cap">↑</kbd>
-                <kbd className="kbd-cap">↓</kbd>
-                navigate
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <kbd className="kbd-cap">↵</kbd>
-                select
-              </span>
-            </div>
-          </motion.div>
-        </div>
-      )}
-    </AnimatePresence>
+            {showShortcuts && (
+              <div className="hidden items-center justify-between border-t border-hairline bg-canvas/60 px-4 py-2 font-mono text-[10px] text-ink-faint sm:flex">
+                <span className="inline-flex items-center gap-1.5">
+                  <kbd className="kbd-cap">↑</kbd>
+                  <kbd className="kbd-cap">↓</kbd>
+                  navigate
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <kbd className="kbd-cap">↵</kbd>
+                  select
+                </span>
+              </div>
+            )}
+      </div>
+    </div>
   );
 }

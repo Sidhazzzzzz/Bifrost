@@ -26,6 +26,7 @@ _API_KEY_RE = re.compile(
     r"|AIza[0-9A-Za-z_-]{35}"
     r"|gsk_[A-Za-z0-9]{40,256}"
     r"|ghp_[A-Za-z0-9]{36}"
+    r"|github_pat_[A-Za-z0-9_]{20,256}"
     r"|bf_live_[0-9a-fA-F]{8}_[0-9a-fA-F]{32}"
     r"|bf_live_[A-Za-z0-9_]{16,256}"
     r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
@@ -145,6 +146,15 @@ def redact_text(text: str) -> RedactionResult:
 
     def _sub_secret_assign(match: re.Match[str]) -> str:
         secret = match.group(1)
+        # Skip benign snake_case / SCREAMING_SNAKE_CASE identifiers and placeholders.
+        has_digit = any("0" <= ch <= "9" for ch in secret)
+        has_mixed = (
+            any("a" <= ch <= "z" for ch in secret)
+            and any("A" <= ch <= "Z" for ch in secret)
+        )
+        has_b64_sym = "/" in secret or "+" in secret
+        if not (has_digit or has_mixed or has_b64_sym):
+            return match.group(0)
         if _shannon_entropy(secret) >= 3.5:
             _record("API_KEY")
             start, end = match.span(1)

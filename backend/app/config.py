@@ -48,7 +48,14 @@ class Settings(BaseSettings):
                 low = key.lower()
                 if low == "channel_binding":
                     continue
-                if low == "sslmode" and val.lower() in {"require", "verify-full", "verify-ca"}:
+                if low == "sslmode" and val.lower() in {
+                    "disable",
+                    "allow",
+                    "prefer",
+                    "require",
+                    "verify-full",
+                    "verify-ca",
+                }:
                     if not has_ssl:
                         cleaned.append(("ssl", val.lower()))
                         has_ssl = True
@@ -63,11 +70,22 @@ class Settings(BaseSettings):
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
     def _parse_cors_origins(cls, value: object) -> object:
+        items: list[object]
         if isinstance(value, str):
             stripped = value.strip()
             if not stripped:
                 return []
             if stripped.startswith("["):
-                return json.loads(stripped)
-            return [origin.strip() for origin in stripped.split(",") if origin.strip()]
-        return value
+                parsed = json.loads(stripped)
+                items = parsed if isinstance(parsed, list) else []
+            else:
+                items = stripped.split(",")
+        elif isinstance(value, (list, tuple, set)):
+            items = list(value)
+        else:
+            return value
+        return [
+            origin.strip().rstrip("/")
+            for origin in items
+            if isinstance(origin, str) and origin.strip().rstrip("/")
+        ]

@@ -1,3 +1,6 @@
+import ssl
+from urllib.parse import parse_qsl, urlsplit
+
 from sqlalchemy import event, inspect, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -13,8 +16,26 @@ SANDBOX_TENANT_NAME = "Sandbox"
 DEFAULT_DAILY_BUDGET_USD = 5.0
 
 
+def _asyncpg_ssl_connect_args(database_url: str) -> dict[str, object]:
+    """Use system CAs for ssl=verify-full/verify-ca so slim images don't need root.crt."""
+    parts = urlsplit(database_url)
+    if parts.scheme.lower() != "postgresql+asyncpg" or not parts.query:
+        return {}
+    ssl_mode = next(
+        (v.lower() for k, v in parse_qsl(parts.query) if k.lower() == "ssl"),
+        "",
+    )
+    if ssl_mode not in {"verify-full", "verify-ca"}:
+        return {}
+    ctx = ssl.create_default_context()
+    if ssl_mode == "verify-ca":
+        ctx.check_hostname = False
+    return {"ssl": ctx}
+
+
 def create_engine(database_url: str) -> AsyncEngine:
-    engine = create_async_engine(database_url, pool_pre_ping=True)
+    connect_args = _asyncpg_ssl_connect_args(database_url)
+    engine = create_async_engine(database_url, pool_pre_ping=True, connect_args=connect_args)
     if database_url.startswith("sqlite"):
 
         @event.listens_for(engine.sync_engine, "connect")

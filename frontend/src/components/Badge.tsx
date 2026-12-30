@@ -4,13 +4,15 @@ type BadgeVariant = "emerald" | "amber" | "rose" | "neutral" | "contrast";
 
 const STYLES: Record<BadgeVariant, string> = {
   emerald:
-    "border-emerald-600/25 bg-emerald-600/10 text-emerald-700 dark:border-emerald-500/25 dark:bg-emerald-500/10 dark:text-emerald-400",
+    "bg-emerald-500/10 text-emerald-600 ring-emerald-500/20 dark:text-emerald-400",
   amber:
-    "border-amber-600/25 bg-amber-600/10 text-amber-700 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-400",
+    "bg-amber-500/10 text-amber-700 ring-amber-500/20 dark:text-amber-400",
   rose:
-    "border-rose-600/25 bg-rose-600/10 text-rose-700 dark:border-rose-500/25 dark:bg-rose-500/10 dark:text-rose-400",
-  neutral: "border-hairline bg-subtle text-ink-muted",
-  contrast: "border-action bg-action text-action-ink",
+    "bg-rose-500/10 text-rose-700 ring-rose-500/20 dark:text-rose-400",
+  neutral:
+    "bg-zinc-100 text-zinc-700 ring-zinc-200/80 dark:bg-white/[0.06] dark:text-zinc-300 dark:ring-white/[0.08]",
+  contrast:
+    "bg-action text-action-ink ring-transparent",
 };
 
 interface BadgeProps {
@@ -22,7 +24,7 @@ interface BadgeProps {
 export function Badge({ variant = "neutral", children, className = "" }: BadgeProps) {
   return (
     <span
-      className={`inline-flex items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none tracking-tight ${STYLES[variant]} ${className}`}
+      className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] font-medium leading-none tracking-tight ring-1 ring-inset ${STYLES[variant]} ${className}`}
     >
       {children}
     </span>

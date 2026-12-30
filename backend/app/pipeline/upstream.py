@@ -315,6 +315,7 @@ class StreamMetrics:
     finish_reasons: list[str] = field(default_factory=lambda: ["stop"])
     ttft_ms: float = 0.0
     completed: bool = False
+    saw_error: bool = False
     _saw_token: bool = False
     _finish_set: set[str] = field(default_factory=set)
     _output_chunks: list[str] = field(default_factory=list)
@@ -342,10 +343,17 @@ def _extract_last_user_prompt(messages: Sequence[dict[str, Any]]) -> str:
 def generate_sandbox_reply(messages: Sequence[dict[str, Any]], model: str) -> str:
     prompt = _extract_last_user_prompt(messages)
     low = prompt.lower()
+    norm = low.strip("?.! ")
 
-    if "capital of japan" in low or "japan's capital" in low:
+    if (
+        norm in {"capital of japan", "japan's capital"}
+        or "what is the capital of japan" in low
+        or "japan's capital city" in low
+    ):
         return "Tokyo is the capital of Japan."
-    if "halting problem" in low:
+    if "halting problem" in low and any(
+        kw in low for kw in ("prove", "proof", "undecidable", "diagonalization", "outline")
+    ):
         return (
             "Proof outline (diagonalization):\n"
             "- Assume a total decider `H(P, x)` returns `true` iff `P` halts on input `x`.\n"
@@ -356,7 +364,9 @@ def generate_sandbox_reply(messages: Sequence[dict[str, Any]], model: str) -> st
             "to a finite DAG. This preserves soundness (no missed non-termination) at the cost "
             "of false positives, rejecting some valid dynamic workflows."
         )
-    if "tcp" in low and "udp" in low:
+    if "tcp" in low and "udp" in low and any(
+        kw in low for kw in ("difference", "differences", "compare", "vs", "versus")
+    ):
         return (
             "- **Connection state:** TCP is connection-oriented (3-way handshake); "
             "UDP is connectionless.\n"
@@ -368,10 +378,14 @@ def generate_sandbox_reply(messages: Sequence[dict[str, Any]], model: str) -> st
             "UDP favors low latency (DNS, voice/video, gaming)."
         )
     if "webhook failed" in low:
+        prefix = (
+            "Bifrost redacted detected PII and secret tokens before dispatch, "
+            "so no raw secrets left the gateway.\n\n"
+            if "[REDACTED_" in prompt
+            else ""
+        )
         return (
-            "Bifrost redacted the email, phone number, and API keys before dispatch, "
-            "so no secrets left the gateway.\n\n"
-            "Webhook debugging checklist:\n"
+            f"{prefix}Webhook debugging checklist:\n"
             "- Check the target endpoint's HTTP status "
             "(`401`/`403` auth vs. `400`/`422` payload).\n"
             "- Verify the HMAC signature header matches the raw body with the active secret.\n"
@@ -554,13 +568,18 @@ def _update_metrics_from_sse_line(
     if not raw:
         return
     if raw == "[DONE]":
-        metrics.completed = True
+        if not metrics.saw_error:
+            metrics.completed = True
         return
     try:
         event = json.loads(raw)
     except ValueError:
         return
     if not isinstance(event, dict):
+        return
+    if event.get("error"):
+        metrics.saw_error = True
+        metrics.completed = False
         return
     model = event.get("model")
     if isinstance(model, str) and model:
@@ -581,7 +600,11 @@ def _update_metrics_from_sse_line(
             reason = choice.get("finish_reason")
             if isinstance(reason, str) and reason:
                 metrics._finish_set.add(reason)
-                metrics.completed = True
+                if reason.strip().lower() in {"error", "content_filter"}:
+                    metrics.saw_error = True
+                    metrics.completed = False
+                elif not metrics.saw_error:
+                    metrics.completed = True
     usage = event.get("usage")
     if isinstance(usage, dict):
         in_tok = usage.get("prompt_tokens")
@@ -668,6 +691,8 @@ async def open_live_stream(
             await breaker.record_failure()
             raise
         finally:
+            if metrics.saw_error:
+                metrics.completed = False
             if not failed and not cancelled:
                 await breaker.record_success()
             if metrics._finish_set:

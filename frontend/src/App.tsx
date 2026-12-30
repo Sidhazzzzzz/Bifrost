@@ -1,14 +1,13 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Menu } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
 import { getSystemStatus, type BifrostProfile, type SystemStatus } from "./lib/api";
 import { useWorkspace } from "./lib/workspace";
-import { BifrostMark, MobileDrawer, Sidebar, type NavTab } from "./components/Sidebar";
+import { MobileDrawer, Sidebar, type NavTab } from "./components/Sidebar";
 import { ThemeToggle } from "./components/ThemeToggle";
 import { ConnectModal } from "./components/ConnectModal";
 import { WorkspaceModal } from "./components/WorkspaceModal";
 import { CommandPalette } from "./components/CommandPalette";
-import { Walkthrough, type WalkthroughMode } from "./components/Walkthrough";
+import { Walkthrough } from "./components/Walkthrough";
 import { NotFoundPage } from "./pages/NotFoundPage";
 
 const OverviewPage = lazy(() =>
@@ -27,10 +26,10 @@ const KeysPage = lazy(() =>
 const VALID_TABS: NavTab[] = ["overview", "playground", "traces", "keys"];
 
 const PAGE_TITLES: Record<NavTab, string> = {
-  overview: "Overview — Bifrost",
-  playground: "Playground — Bifrost",
-  traces: "Traces — Bifrost",
-  keys: "Virtual Keys — Bifrost",
+  overview: "Overview · Bifrost",
+  playground: "Playground · Bifrost",
+  traces: "Traces · Bifrost",
+  keys: "API Keys · Bifrost",
 };
 
 type RouteState = { tab: NavTab | null; raw: string };
@@ -60,7 +59,6 @@ export function App() {
   const [workspaceOpen, setWorkspaceOpen] = useState<boolean>(false);
   const [commandOpen, setCommandOpen] = useState<boolean>(false);
   const [guideOpen, setGuideOpen] = useState<boolean>(false);
-  const [guideMode, setGuideMode] = useState<WalkthroughMode>("tab");
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
 
@@ -98,7 +96,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    document.title = route.tab ? PAGE_TITLES[route.tab] : "Not Found — Bifrost";
+    document.title = route.tab ? PAGE_TITLES[route.tab] : "Not Found · Bifrost";
   }, [route.tab]);
 
   // Global Ctrl+K / Cmd+K shortcut for Command Palette
@@ -113,12 +111,11 @@ export function App() {
     return () => document.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // Auto-offer walkthrough once on first visit
+  // Auto-offer contextual tab walkthrough once on first visit
   useEffect(() => {
     try {
       if (!window.localStorage.getItem("bifrost_tour_seen")) {
         const timer = window.setTimeout(() => {
-          setGuideMode("full");
           setGuideOpen(true);
         }, 600);
         return () => window.clearTimeout(timer);
@@ -129,7 +126,6 @@ export function App() {
   }, []);
 
   const openTabGuide = useCallback(() => {
-    setGuideMode("tab");
     setGuideOpen(true);
   }, []);
 
@@ -138,16 +134,6 @@ export function App() {
     if (window.location.hash !== `#${tab}`) {
       window.history.pushState(null, "", `#${tab}`);
     }
-  }, []);
-
-  const handleEnsurePlayground = useCallback(() => {
-    setRoute((prev) => {
-      if (prev.tab === "playground") return prev;
-      if (window.location.hash !== "#playground") {
-        window.history.pushState(null, "", "#playground");
-      }
-      return { tab: "playground", raw: "playground" };
-    });
   }, []);
 
   const handleClearChat = useCallback(() => {
@@ -197,9 +183,13 @@ export function App() {
             <button
               type="button"
               onClick={() => handleSelect("overview")}
-              className="flex items-center gap-2 rounded focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
+              className="flex items-center gap-2.5 rounded focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
             >
-              <BifrostMark className="h-5 w-5" />
+              <img
+                src="/logo.png"
+                alt="Bifrost"
+                className="h-8 w-8 shrink-0 rounded-lg object-contain ring-1 ring-zinc-900/10 dark:ring-white/15"
+              />
               <span className="text-sm font-semibold tracking-tight text-ink">Bifrost</span>
             </button>
           </div>
@@ -233,7 +223,7 @@ export function App() {
 
         <main className="min-w-0 flex-1">
           {/* Keep Playground mounted across tab switches so thread, SSE stream, and BYOK key survive */}
-          <div className={route.tab === "playground" ? "block min-w-0" : "hidden"}>
+          <div className={route.tab === "playground" ? "block min-w-0 animate-page-in" : "hidden"}>
             <Suspense fallback={<PageFallback />}>
               <PlaygroundPage
                 key={`playground-${workspace.tenantId}`}
@@ -251,42 +241,33 @@ export function App() {
           </div>
 
           {route.tab !== "playground" && (
-            <AnimatePresence mode="wait" initial={false}>
-              <motion.div
-                key={viewKey}
-                initial={{ opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -4 }}
-                transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
-                className="min-w-0"
-              >
-                <Suspense fallback={<PageFallback />}>
-                  {route.tab === "overview" && (
-                    <OverviewPage
-                      key={`overview-${workspace.tenantId}`}
-                      status={status}
-                      onOpenPlayground={() => handleSelect("playground")}
-                      onOpenGuide={openTabGuide}
-                    />
-                  )}
-                  {route.tab === "traces" && (
-                    <TracesPage
-                      key={`traces-${workspace.tenantId}`}
-                      onOpenGuide={openTabGuide}
-                    />
-                  )}
-                  {route.tab === "keys" && (
-                    <KeysPage
-                      key={`keys-${workspace.tenantId}`}
-                      onOpenGuide={openTabGuide}
-                    />
-                  )}
-                  {route.tab === null && (
-                    <NotFoundPage route={route.raw} onGoHome={() => handleSelect("overview")} />
-                  )}
-                </Suspense>
-              </motion.div>
-            </AnimatePresence>
+            <div key={viewKey} className="min-w-0 animate-page-in">
+              <Suspense fallback={<PageFallback />}>
+                {route.tab === "overview" && (
+                  <OverviewPage
+                    key={`overview-${workspace.tenantId}`}
+                    status={status}
+                    onOpenPlayground={() => handleSelect("playground")}
+                    onOpenGuide={openTabGuide}
+                  />
+                )}
+                {route.tab === "traces" && (
+                  <TracesPage
+                    key={`traces-${workspace.tenantId}`}
+                    onOpenGuide={openTabGuide}
+                  />
+                )}
+                {route.tab === "keys" && (
+                  <KeysPage
+                    key={`keys-${workspace.tenantId}`}
+                    onOpenGuide={openTabGuide}
+                  />
+                )}
+                {route.tab === null && (
+                  <NotFoundPage route={route.raw} onGoHome={() => handleSelect("overview")} />
+                )}
+              </Suspense>
+            </div>
           )}
         </main>
       </div>
@@ -313,10 +294,7 @@ export function App() {
       <Walkthrough
         open={guideOpen}
         activeTab={route.tab ?? "overview"}
-        mode={guideMode}
-        onModeChange={setGuideMode}
         onClose={() => setGuideOpen(false)}
-        onEnsurePlayground={handleEnsurePlayground}
       />
     </div>
   );

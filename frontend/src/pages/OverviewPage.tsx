@@ -158,12 +158,14 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
 
   return (
     <div className="flex flex-col">
-      {/* Header bar */}
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline px-5 py-3.5 lg:px-7">
+      {/* Console Header */}
+      <header className="mb-5 flex flex-wrap items-center justify-between gap-4 border-b border-zinc-200 px-5 pb-4 pt-5 dark:border-white/[0.08] lg:px-7">
         <div>
-          <h1 className="text-base font-semibold tracking-tight text-ink">Overview</h1>
-          <p className="text-xs text-ink-muted">
-            Routing efficiency, cache hits, and token savings across the active tenant.
+          <h1 className="text-lg font-medium tracking-[-0.02em] text-zinc-900 dark:text-zinc-100">
+            Overview
+          </h1>
+          <p className="mt-0.5 text-xs text-zinc-500">
+            Spend, latency, and cache hit rate.
           </p>
         </div>
 
@@ -223,7 +225,7 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
             animate={{ opacity: 1, height: "auto" }}
             exit={{ opacity: 0, height: 0 }}
             transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-            className="overflow-hidden border-b border-hairline bg-subtle/60"
+            className="overflow-hidden border-y border-hairline bg-subtle/60"
           >
             <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-2.5 lg:px-7">
               <p className="text-xs leading-relaxed text-ink-muted">
@@ -280,22 +282,36 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
         variants={staggerRow}
         initial="hidden"
         animate="visible"
-        className="grid grid-cols-1 divide-y divide-hairline border-b border-hairline bg-surface sm:grid-cols-2 sm:divide-x sm:divide-y-0 xl:grid-cols-4"
+        className={`grid grid-cols-1 divide-y divide-hairline border-b border-hairline bg-surface sm:grid-cols-2 sm:divide-x sm:divide-y-0 xl:grid-cols-4 ${
+          bannerOpen ? "" : "border-t"
+        }`}
       >
         <motion.div variants={staggerItem} className="px-5 py-4 lg:px-6">
           <div className="flex items-center justify-between text-[11px] text-ink-muted">
             <span>{status?.sandbox_mode ? "Cost Reduction (Simulated)" : "Cost Reduction"}</span>
             <span className="font-mono text-[10px] text-ink-faint">{days}d</span>
           </div>
-          <div className="metric-num mt-1.5 text-2xl font-semibold text-positive">
-            {overview ? formatPct(overview.cost_reduction_pct) : "—"}
-          </div>
-          <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] text-ink-faint">
-            <span className="text-positive">
-              {overview ? `${formatUsd(overview.cost_saved_usd)} saved` : "—"}
-            </span>
-            <span>{overview ? `${formatUsd(overview.cost_actual_usd)} spend` : "—"}</span>
-          </div>
+          {loading && !overview ? (
+            <>
+              <div className="mt-2 h-7 w-24 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+              <div className="mt-2.5 flex items-center justify-between gap-2">
+                <div className="h-3.5 w-20 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                <div className="h-3.5 w-16 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="metric-num mt-1.5 text-2xl font-semibold text-positive">
+                {overview ? formatPct(overview.cost_reduction_pct) : "—"}
+              </div>
+              <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-ink-faint">
+                <span className="text-positive">
+                  {overview ? `${formatUsd(overview.cost_saved_usd)} saved` : "—"}
+                </span>
+                <span>{overview ? `${formatUsd(overview.cost_actual_usd)} spend` : "—"}</span>
+              </div>
+            </>
+          )}
         </motion.div>
 
         <motion.div
@@ -306,15 +322,27 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
             <span>Cache Hit Rate</span>
             <span className="font-mono text-[10px] text-ink-faint">L1 + L2</span>
           </div>
-          <div className="metric-num mt-1.5 text-2xl font-semibold text-ink">
-            {overview ? formatPct(overview.cache_hit_rate * 100) : "—"}
-          </div>
-          <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] text-ink-faint">
-            <span className="text-positive">
-              L1 {overview ? formatNumber(overview.cache_hits_l1) : "—"}
-            </span>
-            <span>L2 {overview ? formatNumber(overview.cache_hits_l2) : "—"}</span>
-          </div>
+          {loading && !overview ? (
+            <>
+              <div className="mt-2 h-7 w-20 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+              <div className="mt-2.5 flex items-center justify-between gap-2">
+                <div className="h-3.5 w-12 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                <div className="h-3.5 w-12 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="metric-num mt-1.5 text-2xl font-semibold text-ink">
+                {overview ? formatPct(overview.cache_hit_rate * 100) : "—"}
+              </div>
+              <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-ink-faint">
+                <span className="text-positive">
+                  L1 {overview ? formatNumber(overview.cache_hits_l1) : "—"}
+                </span>
+                <span>L2 {overview ? formatNumber(overview.cache_hits_l2) : "—"}</span>
+              </div>
+            </>
+          )}
         </motion.div>
 
         <motion.div
@@ -325,15 +353,27 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
             <span>Tokens Saved</span>
             <span className="font-mono text-[10px] text-ink-faint">compress + cache</span>
           </div>
-          <div className="metric-num mt-1.5 text-2xl font-semibold text-ink">
-            {overview ? formatNumber(overview.tokens_saved) : "—"}
-          </div>
-          <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] text-ink-faint">
-            <span className="text-positive">
-              {overview ? `${formatPct(overview.token_reduction_pct)} reduced` : "—"}
-            </span>
-            <span>{overview ? `${formatNumber(overview.tokens_orig)} orig` : "—"}</span>
-          </div>
+          {loading && !overview ? (
+            <>
+              <div className="mt-2 h-7 w-24 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+              <div className="mt-2.5 flex items-center justify-between gap-2">
+                <div className="h-3.5 w-20 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                <div className="h-3.5 w-16 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="metric-num mt-1.5 text-2xl font-semibold text-ink">
+                {overview ? formatNumber(overview.tokens_saved) : "—"}
+              </div>
+              <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-ink-faint">
+                <span className="text-positive">
+                  {overview ? `${formatPct(overview.token_reduction_pct)} reduced` : "—"}
+                </span>
+                <span>{overview ? `${formatNumber(overview.tokens_orig)} orig` : "—"}</span>
+              </div>
+            </>
+          )}
         </motion.div>
 
         <motion.div
@@ -344,18 +384,31 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
             <span>Gateway Overhead</span>
             <span className="font-mono text-[10px] text-ink-faint">avg</span>
           </div>
-          <div className="metric-num mt-1.5 text-2xl font-semibold text-ink">
-            {overview ? formatMs(overview.avg_overhead_ms) : "—"}
-          </div>
-          <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] text-ink-faint">
-            <span>P95 {overview ? formatMs(overview.p95_overhead_ms) : "—"}</span>
-            <span>TTFT {overview ? formatMs(overview.avg_ttft_ms) : "—"}</span>
-          </div>
+          {loading && !overview ? (
+            <>
+              <div className="mt-2 h-7 w-20 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+              <div className="mt-2.5 flex items-center justify-between gap-2">
+                <div className="h-3.5 w-16 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                <div className="h-3.5 w-16 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="metric-num mt-1.5 text-2xl font-semibold text-ink">
+                {overview ? formatMs(overview.avg_overhead_ms) : "—"}
+              </div>
+              <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-ink-faint">
+                <span>P95 {overview ? formatMs(overview.p95_overhead_ms) : "—"}</span>
+                <span>TTFT {overview ? formatMs(overview.avg_ttft_ms) : "—"}</span>
+              </div>
+            </>
+          )}
         </motion.div>
       </motion.section>
 
       {/* Flat Recharts Row with stagger entrance */}
       <motion.section
+        data-tour="overview-charts"
         variants={staggerRow}
         initial="hidden"
         animate="visible"

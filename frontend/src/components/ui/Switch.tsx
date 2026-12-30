@@ -1,30 +1,17 @@
-import { motion } from "motion/react";
-
 interface SwitchProps {
   checked: boolean;
   onChange: (checked: boolean) => void;
   label: string;
+  description?: string;
   accent?: "emerald" | "amber" | "ink";
   disabled?: boolean;
 }
-
-const TRACK_ON: Record<NonNullable<SwitchProps["accent"]>, string> = {
-  emerald: "bg-emerald-600 dark:bg-emerald-500 border-emerald-600 dark:border-emerald-500",
-  amber: "bg-amber-500 border-amber-500",
-  ink: "bg-action border-action",
-};
-
-const THUMB_ON: Record<NonNullable<SwitchProps["accent"]>, string> = {
-  emerald: "bg-white",
-  amber: "bg-white",
-  ink: "bg-action-ink",
-};
 
 export function Switch({
   checked,
   onChange,
   label,
-  accent = "ink",
+  description,
   disabled = false,
 }: SwitchProps) {
   return (
@@ -34,25 +21,39 @@ export function Switch({
       aria-checked={checked}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className="group inline-flex items-center gap-2 rounded-md px-1 py-0.5 text-[11px] font-medium text-ink-muted transition-colors hover:text-ink focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong disabled:cursor-not-allowed disabled:opacity-45 select-none"
+      className="group -mx-2.5 flex w-[calc(100%+1.25rem)] cursor-pointer select-none items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left transition-colors duration-100 hover:bg-zinc-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50 focus-visible:ring-offset-1 focus-visible:ring-offset-white disabled:cursor-not-allowed disabled:opacity-45 dark:hover:bg-white/[0.04] dark:focus-visible:ring-offset-zinc-950"
     >
+      <span className="min-w-0 flex-1">
+        <span
+          className={`block text-[13px] font-medium leading-tight transition-colors duration-100 ${
+            checked
+              ? "text-zinc-900 dark:text-zinc-100"
+              : "text-zinc-600 dark:text-zinc-400"
+          }`}
+        >
+          {label}
+        </span>
+        {description && (
+          <span className="mt-0.5 block text-[11px] leading-snug text-zinc-500">
+            {description}
+          </span>
+        )}
+      </span>
+
       <span
-        className={`relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full border p-[2px] transition-colors duration-150 ${
+        aria-hidden="true"
+        className={`relative inline-flex h-[18px] w-[32px] shrink-0 items-center rounded-full p-[2px] ring-1 ring-inset transition-colors duration-150 ${
           checked
-            ? TRACK_ON[accent]
-            : "border-hairline-strong bg-subtle"
+            ? "bg-emerald-500 ring-emerald-400/30 dark:bg-emerald-500"
+            : "bg-zinc-300 ring-black/5 dark:bg-zinc-800 dark:ring-white/10"
         }`}
       >
-        <motion.span
-          layout
-          animate={{ x: checked ? 14 : 0 }}
-          transition={{ type: "spring", stiffness: 500, damping: 32 }}
-          className={`h-3 w-3 rounded-full shadow-sm ${
-            checked ? THUMB_ON[accent] : "bg-ink-faint group-hover:bg-ink-muted"
+        <span
+          className={`h-[14px] w-[14px] rounded-full bg-white shadow-[0_1px_2px_rgba(0,0,0,0.35)] transition-transform duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] group-active:scale-95 ${
+            checked ? "translate-x-[14px]" : "translate-x-0"
           }`}
         />
       </span>
-      <span className={checked ? "text-ink" : "text-ink-muted"}>{label}</span>
     </button>
   );
 }

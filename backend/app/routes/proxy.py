@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import urlparse
 
+import structlog
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -14,7 +15,6 @@ from starlette.background import BackgroundTask
 
 from app.pipeline.cache import (
     SemanticCache,
-    _embedding_query_text,
     should_bypass_cache,
     stream_cached_completion,
 )
@@ -35,7 +35,7 @@ from app.pipeline.pricing import (
     list_models,
 )
 from app.pipeline.redactor import redact_text
-from app.pipeline.router import ComplexityRouter
+from app.pipeline.router import ComplexityRouter, latest_user_query_text
 from app.pipeline.telemetry import TelemetryRecord, persist_request_telemetry
 from app.pipeline.upstream import (
     CircuitOpenError,
@@ -50,6 +50,7 @@ from app.pipeline.upstream import (
 )
 
 router = APIRouter(prefix="/v1", tags=["proxy"])
+logger = structlog.get_logger("bifrost.proxy")
 DEFAULT_RESERVE_OUTPUT_TOKENS = 1024
 _PENDING_SETTLE_TASKS: set[asyncio.Task[Any]] = set()
 _CACHE_SCOPE_KEYS = (
@@ -349,7 +350,7 @@ async def _finalize_and_persist(
             tenant_id=ctx["tenant_id"], model_requested=ctx["model_requested"],
             profile=ctx["profile"], messages=ctx["redacted_messages"], completion=completion,
             model_served=model_served, tokens_out=tokens_out, finish_reasons=finish_reasons,
-            mode=ctx["mode"], upstream_host=ctx["upstream_host"],
+            mode=ctx["mode"], route_mode=ctx["route_mode"], upstream_host=ctx["upstream_host"],
             vector=ctx["miss_vector"], **ctx["cache_params"],
         )
     await persist_request_telemetry(
@@ -463,13 +464,14 @@ async def chat_completions(
         )
     )
 
+    route_mode = (x_bifrost_route or "auto").strip().lower() or "auto"
     t0 = time.perf_counter()
     cache_status, similarity, miss_vector, hit = "BYPASS" if bypass else "MISS", None, None, None
     if not bypass and cache is not None:
         hit = await cache.lookup(
             tenant_id=auth.tenant_id, model_requested=body.model,
             profile=profile, messages=redacted_messages,
-            mode=mode, upstream_host=upstream_host, **cache_params,
+            mode=mode, route_mode=route_mode, upstream_host=upstream_host, **cache_params,
         )
         miss_vector = hit.vector
         if hit.status in {"L1_EXACT", "L2_SEMANTIC"} and hit.completion is not None:
@@ -478,6 +480,7 @@ async def chat_completions(
 
     ctx: dict[str, Any] = {
         "session_factory": session_factory, "cache": cache, "bypass": bypass, "mode": mode,
+        "route_mode": route_mode,
         "redis": redis_client, "budget_reservation": None, "budget_settled": False,
         "accounting_date": budget_snapshot_date,
         "upstream_host": upstream_host, "is_anon_byok": is_anon_byok,
@@ -528,17 +531,25 @@ async def chat_completions(
     t0 = time.perf_counter()
     if router_engine is not None:
         if miss_vector is None and router_engine.needs_embedding(
-            model_requested=body.model, tools=router_tools, route_mode=x_bifrost_route
+            model_requested=body.model,
+            tools=router_tools,
+            route_mode=x_bifrost_route,
+            messages=redacted_messages,
         ):
             embedder = getattr(request.app.state, "embedder", None)
-            q_text = _embedding_query_text(redacted_messages)
+            q_text = latest_user_query_text(redacted_messages)
             if embedder is not None and q_text:
-                miss_vector = await embedder.embed(q_text)
+                try:
+                    miss_vector = await embedder.embed(q_text)
+                except Exception as exc:
+                    logger.warning("router_embed_failed", error=str(exc))
+                    miss_vector = None
                 ctx["miss_vector"] = miss_vector
+        non_system_count = sum(1 for m in redacted_messages if m.get("role") != "system")
         decision = await router_engine.route(
             miss_vector, redacted_messages, model_requested=body.model,
             profile=profile, tools=router_tools, route_mode=x_bifrost_route,
-            token_count=tokens_in_orig,
+            token_count=tokens_in_orig if non_system_count == 1 else None,
         )
         model_served = decision.model_served
         ctx["escalated"] = decision.escalated

@@ -154,32 +154,24 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
     onClose();
   };
 
-  return (
-    <AnimatePresence>
-      {open && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.16 }}
-            onClick={() => {
-              if (step === "form") onClose();
-              else if (step === "confirm-reset") setStep("form");
-            }}
-            className="absolute inset-0 bg-black/55 backdrop-blur-[1px]"
-          />
+  if (!open) return null;
 
-          <motion.div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="workspace-modal-title"
-            initial={{ opacity: 0, scale: 0.96, y: 8 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.96, y: 6 }}
-            transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-            className="relative w-full max-w-md overflow-hidden rounded-xl border border-hairline-strong bg-surface shadow-2xl shadow-black/25 dark:shadow-black/60"
-          >
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div
+        onClick={() => {
+          if (step === "form") onClose();
+          else if (step === "confirm-reset") setStep("form");
+        }}
+        className="animate-backdrop-in absolute inset-0 bg-black/55 backdrop-blur-[2px]"
+      />
+
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="workspace-modal-title"
+        className="animate-modal-in relative w-full max-w-md overflow-hidden rounded-xl border border-hairline-strong bg-surface shadow-2xl shadow-black/25 dark:shadow-black/60"
+      >
             <AnimatePresence mode="wait">
               {step === "form" ? (
                 <motion.form
@@ -285,8 +277,8 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
                     </div>
 
                     {mode === "create" ? (
-                      <label className="block space-y-1.5">
-                        <span className="font-mono text-[11px] font-medium text-ink">
+                      <label className="block">
+                        <span className="mb-1.5 block text-xs font-medium text-zinc-600 dark:text-zinc-400">
                           Workspace Name
                         </span>
                         <input
@@ -295,15 +287,15 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
                           value={name}
                           onChange={(e) => setName(e.target.value)}
                           placeholder="e.g. Acme Staging"
-                          className="input-field w-full text-xs"
+                          className="input-field w-full"
                           required
                           autoFocus
                         />
                       </label>
                     ) : (
                       <div className="space-y-3">
-                        <label className="block space-y-1.5">
-                          <span className="font-mono text-[11px] font-medium text-ink">
+                        <label className="block">
+                          <span className="mb-1.5 block text-xs font-medium text-zinc-600 dark:text-zinc-400">
                             Workspace Key
                           </span>
                           <input
@@ -312,13 +304,13 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
                             value={existingKey}
                             onChange={(e) => setExistingKey(e.target.value)}
                             placeholder="bf_live_..."
-                            className="input-field w-full font-mono text-xs"
+                            className="input-field w-full font-mono text-[13px]"
                             required
                             autoFocus
                           />
                         </label>
-                        <label className="block space-y-1.5">
-                          <span className="font-mono text-[11px] font-medium text-ink">
+                        <label className="block">
+                          <span className="mb-1.5 block text-xs font-medium text-zinc-600 dark:text-zinc-400">
                             Label (optional)
                           </span>
                           <input
@@ -327,7 +319,7 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
                             value={existingLabel}
                             onChange={(e) => setExistingLabel(e.target.value)}
                             placeholder="e.g. Acme Staging"
-                            className="input-field w-full text-xs"
+                            className="input-field w-full"
                           />
                         </label>
                       </div>
@@ -508,9 +500,7 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
                 </motion.div>
               )}
             </AnimatePresence>
-          </motion.div>
-        </div>
-      )}
-    </AnimatePresence>
+      </div>
+    </div>
   );
 }

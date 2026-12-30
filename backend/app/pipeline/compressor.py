@@ -13,6 +13,9 @@ MAX_JSON_BRACE_STARTS = 200
 MAX_JSON_SCAN_BYTES = 32768
 
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~")
+_UNCLOSED_FENCE_RE = re.compile(r"(?:```|~~~)[\s\S]*$")
+MIN_COMPRESS_CHARS = 32
+MIN_COMPRESS_TOKENS = 10
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _URL_RE = re.compile(r"https?://[^\s<>)\"']+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
@@ -149,8 +152,9 @@ def _shield_segments(text: str) -> tuple[str, list[tuple[str, str]]]:
         shields.append((token, raw))
         return token
 
-    # 1. Fenced code blocks first so internal code/URLs/JSON remain byte-identical.
+    # 1. Fenced code blocks (closed first, then unclosed tail) stay byte-identical.
     work = _FENCED_CODE_RE.sub(lambda m: _add(m.group(0)), text)
+    work = _UNCLOSED_FENCE_RE.sub(lambda m: _add(m.group(0)), work)
 
     # 2. Inline backtick code spans.
     work = _INLINE_CODE_RE.sub(lambda m: _add(m.group(0)), work)
@@ -199,7 +203,10 @@ def _collapse_whitespace(text: str) -> str:
 def _compress_text(text: str, *, role: str, profile: str, orig_tokens: int) -> str:
     if not text:
         return text
-    if role == "system" and profile != "aggressive":
+    # Never mutate system prompts across any profile.
+    if role == "system":
+        return text
+    if len(text.strip()) < MIN_COMPRESS_CHARS or orig_tokens < MIN_COMPRESS_TOKENS:
         return text
 
     work, shields = _shield_segments(text)
@@ -220,8 +227,6 @@ def _compress_text(text: str, *, role: str, profile: str, orig_tokens: int) -> s
         work = _FILLER_RE.sub("", work)
         if profile == "aggressive":
             work = _AGGRESSIVE_FILLER_RE.sub("", work)
-    elif role == "system" and profile == "aggressive":
-        work = _AGGRESSIVE_FILLER_RE.sub("", work)
 
     # Re-collapse whitespace introduced by removals, then restore protected segments verbatim.
     work = _collapse_whitespace(work)

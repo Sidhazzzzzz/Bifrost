@@ -67,6 +67,7 @@ class _StubRouter:
         model_requested: str,
         tools: Any = None,
         route_mode: str | None = None,
+        messages: Any = None,
     ) -> bool:
         return not tools and (route_mode or "").lower() != "pinned"
 

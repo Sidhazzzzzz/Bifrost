@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowUpRight, Check, Copy, KeyRound, Terminal, X } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
+import { motion } from "motion/react";
 import { API_BASE_URL, type BifrostProfile } from "../lib/api";
 import { useToast } from "./Toast";
 
@@ -119,31 +119,21 @@ export function ConnectModal({
     }
   };
 
-  return (
-    <AnimatePresence>
-      {open && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Connect SDK and AI Agents"
-        >
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.15 }}
-            onClick={onClose}
-            className="absolute inset-0 bg-black/55"
-          />
+  if (!open) return null;
 
-          <motion.div
-            initial={{ opacity: 0, y: 12, scale: 0.98 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 8, scale: 0.98 }}
-            transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-            className="relative z-10 w-full max-w-2xl overflow-hidden rounded-xl border border-hairline-strong bg-surface shadow-2xl shadow-black/30"
-          >
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Connect SDK and AI Agents"
+    >
+      <div
+        onClick={onClose}
+        className="animate-backdrop-in absolute inset-0 bg-black/55 backdrop-blur-[2px]"
+      />
+
+      <div className="animate-modal-in relative z-10 w-full max-w-2xl overflow-hidden rounded-xl border border-hairline-strong bg-surface shadow-2xl shadow-black/30">
             {/* Header */}
             <div className="flex items-start justify-between gap-3 border-b border-hairline px-5 py-4">
               <div className="flex items-center gap-2.5">
@@ -210,7 +200,7 @@ export function ConnectModal({
                 type="button"
                 onClick={() => void handleCopy()}
                 aria-label="Copy code snippet"
-                className="absolute right-7 top-7 inline-flex items-center gap-1 rounded-md border border-hairline bg-surface px-2.5 py-1 font-mono text-[10.5px] font-medium text-ink-muted shadow-sm transition-colors hover:border-hairline-strong hover:text-ink focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
+                className="absolute right-7 top-7 inline-flex items-center gap-1 rounded-md border border-hairline bg-surface px-2.5 py-1 font-mono text-[10.5px] font-medium text-ink-muted shadow-sm transition-all duration-150 hover:border-hairline-strong hover:text-ink active:scale-[0.98] focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
               >
                 {copied ? (
                   <>
@@ -250,9 +240,7 @@ export function ConnectModal({
                 </button>
               </div>
             </div>
-          </motion.div>
-        </div>
-      )}
-    </AnimatePresence>
+      </div>
+    </div>
   );
 }

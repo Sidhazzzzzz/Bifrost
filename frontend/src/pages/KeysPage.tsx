@@ -8,7 +8,6 @@ import {
   Loader2,
   Plus,
   RefreshCw,
-  ShieldCheck,
   X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
@@ -153,12 +152,14 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
 
   return (
     <div className="flex flex-col">
-      {/* Clean Stripe-style Header */}
-      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-hairline px-5 py-5 lg:px-7">
+      {/* Console Header */}
+      <header className="mb-5 flex flex-wrap items-center justify-between gap-4 border-b border-zinc-200 px-5 pb-4 pt-5 dark:border-white/[0.08] lg:px-7">
         <div>
-          <h1 className="text-base font-semibold tracking-tight text-ink">Virtual Keys</h1>
-          <p className="mt-0.5 text-xs text-ink-muted">
-            Keys are SHA-256 hashed; raw secrets are shown once.
+          <h1 className="text-lg font-medium tracking-[-0.02em] text-zinc-900 dark:text-zinc-100">
+            API Keys
+          </h1>
+          <p className="mt-0.5 text-xs text-zinc-500">
+            Virtual keys with per-key RPM and daily budget limits.
           </p>
         </div>
 
@@ -188,41 +189,32 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
             className="btn-primary disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5" />
-            Create Virtual Key
+            Create key
           </motion.button>
           <button
             type="button"
             onClick={onOpenGuide}
-            aria-label="Virtual Keys guide"
-            title="Virtual Keys guide"
-            className="inline-flex h-[30px] w-[30px] items-center justify-center rounded-md border border-hairline bg-canvas text-ink-muted transition-colors hover:border-hairline-strong hover:text-ink focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
+            aria-label="API Keys guide"
+            title="API Keys guide"
+            className="inline-flex h-[30px] w-[30px] items-center justify-center rounded-md border border-zinc-200 bg-transparent text-ink-muted transition-colors hover:bg-zinc-100 hover:text-ink focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong dark:border-white/[0.1] dark:hover:bg-white/[0.04]"
           >
             <HelpCircle className="h-3.5 w-3.5" />
           </button>
         </div>
       </header>
 
-      {/* Subtle summary + explicit security trust bar */}
+      {/* Compact key count bar */}
       <div
         data-tour="keys-trust"
-        className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline bg-surface px-5 py-2.5 lg:px-7"
+        className="flex items-center gap-4 border-y border-zinc-200 bg-surface px-5 py-2 font-mono text-[11px] tabular-nums text-ink-faint dark:border-white/[0.08] lg:px-7"
       >
-        <div className="flex items-center gap-4 font-mono text-[11px] text-ink-faint">
-          <span>
-            <strong className="font-medium text-ink">{activeCount}</strong> active
-          </span>
-          <span className="opacity-40">·</span>
-          <span>
-            <strong className="font-medium text-ink">{keys.length}</strong> total
-          </span>
-        </div>
-        <p className="inline-flex items-center gap-1.5 text-[11px] text-ink-muted">
-          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-positive" />
-          <span>
-            Provider keys stay in browser RAM only (never stored or logged). Virtual keys are
-            SHA-256 hashed. Prompts are PII-redacted before caching or storage.
-          </span>
-        </p>
+        <span>
+          <strong className="font-medium text-ink">{activeCount}</strong> active
+        </span>
+        <span className="opacity-40">·</span>
+        <span>
+          <strong className="font-medium text-ink">{keys.length}</strong> total
+        </span>
       </div>
 
       {!isPrivate && (
@@ -242,31 +234,64 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
 
       {/* Clean API Keys Table */}
       <div data-tour="keys-table" className="overflow-x-auto border-b border-hairline">
-        <table className="w-full min-w-[680px] text-left text-xs">
-          <thead className="border-b border-hairline bg-surface font-mono text-[10px] uppercase tracking-wider text-ink-faint">
-            <tr>
-              <th className="px-5 py-2.5 font-medium lg:pl-7">Key Prefix</th>
-              <th className="px-3 py-2.5 font-medium">Status</th>
-              <th className="px-3 py-2.5 text-right font-medium">Rate Limit</th>
-              <th className="px-3 py-2.5 text-right font-medium">Daily Budget</th>
-              <th className="px-3 py-2.5 font-medium">Created</th>
-              <th className="px-5 py-2.5 text-right font-medium lg:pr-7">Action</th>
+        <table className="w-full min-w-[680px] text-left">
+          <thead>
+            <tr className="border-b border-zinc-200 bg-zinc-50/60 dark:border-white/[0.08] dark:bg-white/[0.02]">
+              <th className="px-3.5 py-2.5 pl-5 text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500 lg:pl-7">
+                Key Prefix
+              </th>
+              <th className="px-3.5 py-2.5 text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500">
+                Status
+              </th>
+              <th className="px-3.5 py-2.5 text-right text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500">
+                Rate Limit
+              </th>
+              <th className="px-3.5 py-2.5 text-right text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500">
+                Daily Budget
+              </th>
+              <th className="px-3.5 py-2.5 text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500">
+                Created
+              </th>
+              <th className="px-3.5 py-2.5 pr-5 text-right text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500 lg:pr-7">
+                Action
+              </th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-hairline">
-            {keys.length === 0 ? (
+          <tbody className="divide-y divide-zinc-200/70 dark:divide-white/[0.05]">
+            {loading && keys.length === 0 ? (
+              Array.from({ length: 4 }).map((_, i) => (
+                <tr key={`skeleton-${i}`}>
+                  <td className="px-3.5 py-3 pl-5 lg:pl-7">
+                    <div className="h-6 w-36 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                  </td>
+                  <td className="px-3.5 py-3">
+                    <div className="h-4 w-14 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                  </td>
+                  <td className="px-3.5 py-3">
+                    <div className="ml-auto h-4 w-16 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                  </td>
+                  <td className="px-3.5 py-3">
+                    <div className="ml-auto h-4 w-20 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                  </td>
+                  <td className="px-3.5 py-3">
+                    <div className="h-4 w-28 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                  </td>
+                  <td className="px-3.5 py-3 pr-5 lg:pr-7">
+                    <div className="ml-auto h-6 w-14 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+                  </td>
+                </tr>
+              ))
+            ) : keys.length === 0 ? (
               <tr>
                 <td colSpan={6} className="px-5 py-14 text-center">
                   <div className="mx-auto flex max-w-sm flex-col items-center gap-2">
                     <KeyRound className="h-5 w-5 text-ink-faint" />
-                    <p className="font-mono text-xs text-ink-muted">
-                      {loading ? "Loading virtual keys…" : "No virtual keys issued yet."}
-                    </p>
-                    {!loading && isPrivate && (
+                    <p className="text-[13px] text-ink-muted">No virtual keys issued yet.</p>
+                    {isPrivate && (
                       <button
                         type="button"
                         onClick={openCreateModal}
-                        className="mt-1 font-mono text-[11px] font-medium text-ink underline underline-offset-4 hover:opacity-80"
+                        className="mt-1 text-xs font-medium text-ink underline underline-offset-4 hover:opacity-80"
                       >
                         Create your first key
                       </button>
@@ -284,22 +309,25 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
                 const revoking = revokingId === k.id;
 
                 return (
-                  <tr key={k.id} className="transition-colors hover:bg-subtle/50">
-                    <td className="px-5 py-3 lg:pl-7">
+                  <tr
+                    key={k.id}
+                    className="transition-colors duration-100 hover:bg-zinc-50 dark:hover:bg-white/[0.02]"
+                  >
+                    <td className="px-3.5 py-3 pl-5 text-[13px] lg:pl-7">
                       <div className="inline-flex items-center gap-2">
                         <code className="inline-flex items-center rounded-md border border-hairline bg-canvas px-2 py-1 font-mono text-[11px] text-ink">
                           {k.key_prefix}_••••
                         </code>
                         {isActiveWorkspaceKey && (
-                          <span className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-700 dark:text-amber-400">
+                          <span className="inline-flex items-center rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium leading-none tracking-tight text-amber-700 ring-1 ring-inset ring-amber-500/20 dark:text-amber-400">
                             In use
                           </span>
                         )}
                       </div>
                     </td>
-                    <td className="px-3 py-3">
+                    <td className="px-3.5 py-3 text-[13px]">
                       {active ? (
-                        <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-positive">
+                        <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-positive">
                           <span className="relative flex h-2 w-2">
                             <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-60" />
                             <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
@@ -307,22 +335,22 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
                           Active
                         </span>
                       ) : (
-                        <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-ink-faint">
+                        <span className="inline-flex items-center gap-1.5 text-[12px] text-ink-faint">
                           <span className="h-2 w-2 rounded-full bg-zinc-400/60 dark:bg-zinc-600" />
                           Revoked
                         </span>
                       )}
                     </td>
-                    <td className="metric-num px-3 py-3 text-right text-ink-muted">
+                    <td className="metric-num px-3.5 py-3 text-right text-[13px] tabular-nums text-ink-muted">
                       {k.rpm_limit} RPM
                     </td>
-                    <td className="metric-num px-3 py-3 text-right text-ink-muted">
+                    <td className="metric-num px-3.5 py-3 text-right text-[13px] tabular-nums text-ink-muted">
                       {formatUsd(k.daily_budget_usd, 2)} / day
                     </td>
-                    <td className="whitespace-nowrap px-3 py-3 font-mono text-[11px] text-ink-faint">
+                    <td className="whitespace-nowrap px-3.5 py-3 font-mono text-[12px] tabular-nums text-ink-faint">
                       {formatDateTime(k.created_at)}
                     </td>
-                    <td className="px-5 py-3 text-right lg:pr-7">
+                    <td className="px-3.5 py-3 pr-5 text-right text-[13px] lg:pr-7">
                       {active ? (
                         isActiveWorkspaceKey ? (
                           <button
@@ -379,30 +407,21 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
       </div>
 
       {/* Centered Animated Create / One-Time Secret Reveal Modal */}
-      <AnimatePresence>
-        {modalStep !== "closed" && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.16 }}
-              onClick={() => {
-                if (modalStep === "form") closeModal();
-              }}
-              className="absolute inset-0 bg-black/55 backdrop-blur-[1px]"
-            />
+      {modalStep !== "closed" && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            onClick={() => {
+              if (modalStep === "form") closeModal();
+            }}
+            className="animate-backdrop-in absolute inset-0 bg-black/55 backdrop-blur-[2px]"
+          />
 
-            <motion.div
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="key-modal-title"
-              initial={{ opacity: 0, scale: 0.96, y: 8 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.96, y: 6 }}
-              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-              className="relative w-full max-w-md overflow-hidden rounded-xl border border-hairline-strong bg-surface shadow-2xl shadow-black/25 dark:shadow-black/60"
-            >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="key-modal-title"
+            className="animate-modal-in relative w-full max-w-md overflow-hidden rounded-xl border border-hairline-strong bg-surface shadow-2xl shadow-black/25 dark:shadow-black/60"
+          >
               <AnimatePresence mode="wait">
                 {modalStep === "form" ? (
                   <motion.form
@@ -416,7 +435,7 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
                     <div className="flex items-start justify-between border-b border-hairline px-5 py-4">
                       <div>
                         <h2 id="key-modal-title" className="text-sm font-semibold text-ink">
-                          Create Virtual Key
+                          Create key
                         </h2>
                         <p className="mt-0.5 text-xs text-ink-muted">
                           Set rate limit and daily spend guardrails for this key.
@@ -433,8 +452,8 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
                     </div>
 
                     <div className="space-y-4 px-5 py-5">
-                      <label className="block space-y-1.5">
-                        <span className="font-mono text-[11px] font-medium text-ink">
+                      <label className="block">
+                        <span className="mb-1.5 block text-xs font-medium text-zinc-600 dark:text-zinc-400">
                           RPM Limit
                         </span>
                         <input
@@ -444,17 +463,17 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
                           step={1}
                           value={rpmLimit}
                           onChange={(e) => setRpmLimit(e.target.value)}
-                          className="input-field w-full font-mono text-xs"
+                          className="input-field w-full font-mono text-[13px] tabular-nums"
                           required
                           autoFocus
                         />
-                        <span className="block text-[11px] text-ink-faint">
+                        <span className="mt-1 block text-[11px] text-ink-faint">
                           Allowed requests per minute (1–1000).
                         </span>
                       </label>
 
-                      <label className="block space-y-1.5">
-                        <span className="font-mono text-[11px] font-medium text-ink">
+                      <label className="block">
+                        <span className="mb-1.5 block text-xs font-medium text-zinc-600 dark:text-zinc-400">
                           Daily Budget (USD)
                         </span>
                         <input
@@ -464,10 +483,10 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
                           step={0.1}
                           value={dailyBudget}
                           onChange={(e) => setDailyBudget(e.target.value)}
-                          className="input-field w-full font-mono text-xs"
+                          className="input-field w-full font-mono text-[13px] tabular-nums"
                           required
                         />
-                        <span className="block text-[11px] text-ink-faint">
+                        <span className="mt-1 block text-[11px] text-ink-faint">
                           Hard daily spend cap ($0.10–$1000.00).
                         </span>
                       </label>
@@ -494,7 +513,7 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
                         ) : (
                           <Plus className="h-3.5 w-3.5" />
                         )}
-                        {creating ? "Creating…" : "Create Key"}
+                        {creating ? "Creating…" : "Create key"}
                       </motion.button>
                     </div>
                   </motion.form>
@@ -562,10 +581,9 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
                   </motion.div>
                 )}
               </AnimatePresence>
-            </motion.div>
           </div>
-        )}
-      </AnimatePresence>
+        </div>
+      )}
     </div>
   );
 }

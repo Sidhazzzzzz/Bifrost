@@ -1,4 +1,5 @@
 import asyncio
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -157,6 +158,57 @@ def _message_text(message: dict[str, Any]) -> str:
     return ""
 
 
+TRIVIAL_PROMPT_MAX_CHARS = 24
+TRIVIAL_PROMPT_MAX_WORDS = 3
+
+
+def latest_user_text(messages: Sequence[dict[str, Any]]) -> str:
+    """Return the latest user message text (falling back to last non-system message)."""
+    for message in reversed(messages):
+        if message.get("role") == "user":
+            return _message_text(message).strip()
+    for message in reversed(messages):
+        if message.get("role") != "system":
+            return _message_text(message).strip()
+    return ""
+
+
+def latest_user_query_text(messages: Sequence[dict[str, Any]]) -> str:
+    """Format only the latest user turn to match train_router.py single-turn input."""
+    text = latest_user_text(messages)
+    return f"user: {text}" if text else ""
+
+
+def is_trivial_prompt(messages: Sequence[dict[str, Any]] | None) -> bool:
+    """Return True for short non-technical greetings/acknowledgments (1-3 words)."""
+    if not messages:
+        return False
+    text = latest_user_text(messages)
+    if not text or len(text) > TRIVIAL_PROMPT_MAX_CHARS:
+        return False
+    words = _WORD_RE.findall(text.lower())
+    if len(words) > TRIVIAL_PROMPT_MAX_WORDS:
+        return False
+    if _FENCED_CODE_RE.search(text) or len(_CODE_HINT_RE.findall(text)) >= 1:
+        return False
+    if _CONSTRAINT_RE.search(text):
+        return False
+    if any(w in _REASONING_KEYWORDS for w in words):
+        return False
+    return True
+
+
+def _clamp_prob(value: Any) -> float | None:
+    """Convert raw probability to [0.0, 1.0], returning None for NaN/Inf/invalid values."""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return max(0.0, min(1.0, num))
+
+
 def _approx_token_count(text: str) -> int:
     return max(1, len(text) // 4) if text else 0
 
@@ -166,30 +218,35 @@ def extract_structural_features(
     *,
     token_count: int | None = None,
 ) -> tuple[float, float, float, float, float, float]:
-    """Return 6 normalized structural features matching train_router.py exactly."""
+    """Return 6 normalized structural features matching train_router.py.
+
+    Content features reflect the latest user turn so prior complex turns do not
+    permanently lock follow-ups like 'thanks' or 'ok' onto the frontier tier.
+    """
     non_system = [m for m in messages if m.get("role") != "system"]
-    joined = "\n".join(_message_text(m) for m in non_system)
+    active_text = latest_user_text(messages)
 
     if token_count is None:
         from app.pipeline.pricing import count_messages_tokens
 
         try:
-            total_tokens = count_messages_tokens(messages)
+            active_msg = [{"role": "user", "content": active_text}] if active_text else []
+            total_tokens = count_messages_tokens(active_msg) if active_msg else 0
         except Exception:
-            total_tokens = _approx_token_count(joined)
+            total_tokens = _approx_token_count(active_text)
     else:
         total_tokens = max(0, token_count)
 
     norm_token_count = min(1.0, total_tokens / 1000.0)
     has_code_block = (
         1.0
-        if (_FENCED_CODE_RE.search(joined) or len(_CODE_HINT_RE.findall(joined)) >= 2)
+        if (_FENCED_CODE_RE.search(active_text) or len(_CODE_HINT_RE.findall(active_text)) >= 2)
         else 0.0
     )
-    norm_question_count = min(1.0, joined.count("?") / 5.0)
-    norm_constraint_count = min(1.0, len(_CONSTRAINT_RE.findall(joined)) / 6.0)
+    norm_question_count = min(1.0, active_text.count("?") / 5.0)
+    norm_constraint_count = min(1.0, len(_CONSTRAINT_RE.findall(active_text)) / 6.0)
 
-    words = _WORD_RE.findall(joined.lower())
+    words = _WORD_RE.findall(active_text.lower())
     reasoning_hits = sum(1 for w in words if w in _REASONING_KEYWORDS)
     reasoning_density = (
         min(1.0, (reasoning_hits / len(words)) * 10.0) if words else 0.0
@@ -241,18 +298,20 @@ def decide_route(
     complexity_score: float | None,
     tools: Any = None,
     route_mode: str | None = None,
+    messages: Sequence[dict[str, Any]] | None = None,
 ) -> RoutingDecision:
     """Pure routing policy applying pinned override, tools guard, and confidence band."""
     pinned = (route_mode or "").strip().lower() == "pinned"
     matched = match_registered_model(model_requested)
     pricing = get_model_pricing(model_requested)
     is_registered_fast = matched is not None and matched.tier == "fast"
+    score = _clamp_prob(complexity_score) if complexity_score is not None else None
 
     if pinned:
         return RoutingDecision(
             tier=pricing.tier,
             model_served=model_requested,
-            complexity_score=complexity_score,
+            complexity_score=score,
             escalated=False,
             reason="route_pinned",
         )
@@ -262,7 +321,7 @@ def decide_route(
         return RoutingDecision(
             tier="frontier",
             model_served=frontier_model,
-            complexity_score=complexity_score,
+            complexity_score=score,
             escalated=True,
             reason="tools_present",
         )
@@ -271,12 +330,21 @@ def decide_route(
         return RoutingDecision(
             tier="fast",
             model_served=model_requested,
-            complexity_score=complexity_score,
+            complexity_score=score,
             escalated=False,
             reason="fast_model_requested",
         )
 
-    if complexity_score is None:
+    if is_trivial_prompt(messages):
+        return RoutingDecision(
+            tier="fast",
+            model_served=resolve_tier_model(model_requested, "fast"),
+            complexity_score=score,
+            escalated=False,
+            reason="trivial_prompt",
+        )
+
+    if score is None:
         return RoutingDecision(
             tier="frontier",
             model_served=model_requested,
@@ -285,7 +353,6 @@ def decide_route(
             reason="router_unavailable",
         )
 
-    score = max(0.0, min(1.0, float(complexity_score)))
     threshold = get_profile_threshold(profile)
 
     if score >= threshold:
@@ -329,18 +396,16 @@ def _load_onnx_session(model_path: Path, threads: int) -> Any:
     )
 
 
-def _extract_positive_prob(outputs: Sequence[Any]) -> float:
+def _extract_positive_prob(outputs: Sequence[Any]) -> float | None:
     if len(outputs) >= 2:
         probs = outputs[1]
         if isinstance(probs, list) and probs and isinstance(probs[0], dict):
-            val = probs[0].get(1, probs[0].get("1", 0.0))
-            return max(0.0, min(1.0, float(val)))
+            return _clamp_prob(probs[0].get(1, probs[0].get("1", 0.0)))
         row = probs[0]
         if len(row) >= 2:
-            return max(0.0, min(1.0, float(row[1])))
-        return max(0.0, min(1.0, float(row[0])))
-    raw = outputs[0][0]
-    return max(0.0, min(1.0, float(raw)))
+            return _clamp_prob(row[1])
+        return _clamp_prob(row[0])
+    return _clamp_prob(outputs[0][0])
 
 
 class ComplexityRouter:
@@ -381,6 +446,7 @@ class ComplexityRouter:
         model_requested: str,
         tools: Any = None,
         route_mode: str | None = None,
+        messages: Sequence[dict[str, Any]] | None = None,
     ) -> bool:
         if self._session is None:
             return False
@@ -390,6 +456,8 @@ class ComplexityRouter:
             return False
         matched = match_registered_model(model_requested)
         if matched is not None and matched.tier == "fast":
+            return False
+        if is_trivial_prompt(messages):
             return False
         return True
 
@@ -404,12 +472,23 @@ class ComplexityRouter:
             return None
         import numpy as np
 
-        features = build_feature_vector(
-            embedding_vec, messages, token_count=token_count
-        ).reshape(1, TOTAL_FEATURE_DIM)
-        features = np.ascontiguousarray(features, dtype=np.float32)
-        outputs = self._session.run(None, {self._input_name: features})
-        return _extract_positive_prob(outputs)
+        try:
+            emb = np.asarray(embedding_vec, dtype=np.float32).reshape(-1)
+            if emb.shape[0] != EMBEDDING_DIM or not bool(np.isfinite(emb).all()):
+                logger.warning("router_invalid_embedding", shape=emb.shape)
+                return None
+            features = build_feature_vector(
+                emb, messages, token_count=token_count
+            ).reshape(1, TOTAL_FEATURE_DIM)
+            if not bool(np.isfinite(features).all()):
+                logger.warning("router_non_finite_features")
+                return None
+            features = np.ascontiguousarray(features, dtype=np.float32)
+            outputs = self._session.run(None, {self._input_name: features})
+            return _extract_positive_prob(outputs)
+        except Exception as exc:
+            logger.warning("router_inference_failed", error=str(exc))
+            return None
 
     async def route(
         self,
@@ -427,17 +506,23 @@ class ComplexityRouter:
             model_requested=model_requested,
             tools=tools,
             route_mode=route_mode,
+            messages=messages,
         ):
-            score = await asyncio.to_thread(
-                self.score_sync,
-                embedding_vec,
-                messages,
-                token_count=token_count,
-            )
+            try:
+                score = await asyncio.to_thread(
+                    self.score_sync,
+                    embedding_vec,
+                    messages,
+                    token_count=token_count,
+                )
+            except Exception as exc:
+                logger.warning("router_dispatch_failed", error=str(exc))
+                score = None
         return decide_route(
             model_requested=model_requested,
             profile=profile,
             complexity_score=score,
             tools=tools,
             route_mode=route_mode,
+            messages=messages,
         )

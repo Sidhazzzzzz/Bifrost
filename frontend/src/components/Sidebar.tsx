@@ -11,7 +11,8 @@ import {
   TerminalSquare,
   X,
 } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
+import { motion } from "motion/react";
+import { formatShortcut, isTouchDevice } from "../lib/platform";
 import type { SystemStatus } from "../lib/api";
 import { useWorkspace } from "../lib/workspace";
 import { ThemeToggle } from "./ThemeToggle";
@@ -41,19 +42,8 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard
   { id: "keys", label: "Virtual Keys", icon: KeyRound },
 ];
 
-export function BifrostMark({ className = "h-5 w-5" }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 32 32" fill="none" className={className} aria-hidden="true">
-      <rect width="32" height="32" rx="6" className="fill-action" />
-      <path
-        d="M8.5 9.5h8.25a4.25 4.25 0 0 1 0 8.5H8.5v-8.5Zm0 8.5h9.5a4.25 4.25 0 0 1 0 8.5H8.5V18Z"
-        className="stroke-action-ink"
-        strokeWidth="2.2"
-        strokeLinejoin="round"
-      />
-      <circle cx="24" cy="9.5" r="2" className="fill-positive" />
-    </svg>
-  );
+export function BifrostMark({ className = "h-6 w-6 rounded-md object-contain" }: { className?: string }) {
+  return <img src="/logo.png" alt="Bifrost" className={className} />;
 }
 
 function SidebarContent({
@@ -69,6 +59,7 @@ function SidebarContent({
   onClose,
 }: SidebarProps & { scope: "desktop" | "mobile"; onClose?: () => void }) {
   const { workspace, isPrivate } = useWorkspace();
+  const showShortcuts = !isTouchDevice();
   const breakers = status ? Object.entries(status.circuit_breakers) : [];
   const openBreakers = breakers.filter(([, b]) => b.state === "open").length;
   const halfOpenBreakers = breakers.filter(([, b]) => b.state === "half_open").length;
@@ -96,9 +87,13 @@ function SidebarContent({
             onSelect("overview");
             onClose?.();
           }}
-          className="flex items-center gap-2 rounded-sm text-left transition-opacity hover:opacity-85 focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
+          className="flex items-center gap-2.5 rounded-sm text-left transition-opacity hover:opacity-85 focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
         >
-          <BifrostMark className="h-6 w-6 shrink-0" />
+          <img
+            src="/logo.png"
+            alt="Bifrost"
+            className="h-8 w-8 shrink-0 rounded-lg object-contain ring-1 ring-zinc-900/10 dark:ring-white/15"
+          />
           <div className="flex items-baseline gap-1.5">
             <span className="text-sm font-semibold tracking-tight text-ink">Bifrost</span>
             <span className="font-mono text-[10px] text-ink-faint">v2</span>
@@ -125,13 +120,17 @@ function SidebarContent({
             onClose?.();
           }}
           aria-label="Open command palette"
-          className="mb-3 flex w-full items-center justify-between rounded-md border border-hairline bg-canvas px-2.5 py-1.5 font-mono text-[11px] text-ink-faint transition-colors hover:border-hairline-strong hover:text-ink-muted focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
+          className="mb-3 flex w-full items-center justify-between rounded-md border border-hairline bg-canvas px-2.5 py-1.5 font-mono text-[11px] text-ink-faint transition-all duration-150 ease-out hover:border-hairline-strong hover:text-ink-muted active:scale-[0.98] focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
         >
           <span className="inline-flex items-center gap-1.5">
             <Search className="h-3 w-3" />
             Search…
           </span>
-          <kbd className="kbd-cap text-[9.5px]">⌘K</kbd>
+          {showShortcuts && (
+            <kbd className="kbd-cap hidden text-[9.5px] sm:inline-flex">
+              {formatShortcut("K")}
+            </kbd>
+          )}
         </button>
 
         <div className="px-2.5 pb-1.5 font-mono text-[10px] uppercase tracking-wider text-ink-faint">
@@ -150,7 +149,7 @@ function SidebarContent({
                 onClose?.();
               }}
               aria-current={active ? "page" : undefined}
-              className={`group relative flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-left text-[13px] font-medium transition-colors duration-150 focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong ${
+              className={`group relative flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-left text-[13px] font-medium transition-all duration-150 ease-out active:scale-[0.98] focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong ${
                 active ? "text-ink" : "text-ink-muted hover:text-ink"
               }`}
             >
@@ -334,28 +333,23 @@ export function Sidebar(props: SidebarProps) {
 
 export function MobileDrawer({ open, onClose, ...props }: MobileDrawerProps) {
   return (
-    <AnimatePresence>
-      {open && (
-        <div className="fixed inset-0 z-50 lg:hidden">
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.16 }}
-            onClick={onClose}
-            className="absolute inset-0 bg-black/50"
-          />
-          <motion.aside
-            initial={{ x: "-100%" }}
-            animate={{ x: 0 }}
-            exit={{ x: "-100%" }}
-            transition={{ type: "spring", stiffness: 460, damping: 40 }}
-            className="absolute inset-y-0 left-0 w-64 max-w-[82vw] border-r border-hairline bg-surface"
-          >
-            <SidebarContent {...props} scope="mobile" onClose={onClose} />
-          </motion.aside>
-        </div>
-      )}
-    </AnimatePresence>
+    <div
+      className={`fixed inset-0 z-50 lg:hidden ${open ? "pointer-events-auto" : "pointer-events-none"}`}
+      aria-hidden={!open}
+    >
+      <div
+        onClick={onClose}
+        className={`absolute inset-0 bg-black/50 backdrop-blur-[2px] transition-opacity duration-200 ease-out ${
+          open ? "opacity-100" : "opacity-0"
+        }`}
+      />
+      <aside
+        className={`absolute inset-y-0 left-0 w-64 max-w-[82vw] border-r border-hairline bg-surface transition-transform duration-200 ease-out ${
+          open ? "translate-x-0" : "-translate-x-full"
+        }`}
+      >
+        <SidebarContent {...props} scope="mobile" onClose={onClose} />
+      </aside>
+    </div>
   );
 }

@@ -1,136 +1,114 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, X } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
 import type { NavTab } from "./Sidebar";
 
 export interface WalkthroughStep {
-  selector?: string;
+  id: string;
+  selector: string;
   title: string;
   body: string;
-  requiresPlayground?: boolean;
 }
-
-export type WalkthroughMode = "tab" | "full";
 
 const TAB_LABELS: Record<NavTab, string> = {
   overview: "Overview",
   playground: "Playground",
   traces: "Traces",
-  keys: "Virtual Keys",
+  keys: "API Keys",
 };
 
 const TAB_STEPS: Record<NavTab, WalkthroughStep[]> = {
   overview: [
     {
-      selector: '[data-tour="overview-banner"]',
-      title: "How Bifrost saves spend",
-      body: "Bifrost sits between your app and LLM providers as an OpenAI-compatible proxy. Every request runs through PII Redaction → L1/L2 Semantic Cache → Token Compression → ONNX Fast/Frontier Routing.",
-    },
-    {
+      id: "overview-kpis",
       selector: '[data-tour="overview-kpis"]',
-      title: "Track real savings & latency",
-      body: "Monitor Cost Reduction, L1/L2 Cache Hit Rate, Tokens Saved, and Gateway Overhead (avg, P95, TTFT) scoped strictly to your active workspace.",
+      title: "Savings, cache & overhead KPIs",
+      body: "Track simulated or live cost reduction, L1/L2 cache hit rate, tokens saved, and gateway overhead (avg, P95, TTFT) scoped to your active workspace.",
     },
     {
+      id: "overview-charts",
+      selector: '[data-tour="overview-charts"]',
+      title: "Spend & traffic charts",
+      body: "Compare total requests against L1/L2 cache hits over time, and spot shifts in cost savings across the selected date window.",
+    },
+    {
+      id: "overview-router",
       selector: '[data-tour="overview-router"]',
-      title: "Inspect the ONNX router",
-      body: "The local ONNX classifier scores prompt complexity using bge-small embeddings + structural features to decide fast vs. frontier cutoffs per profile.",
+      title: "ONNX router artifact",
+      body: "Review the local classifier's feature dimensions, calibrated accuracy, and per-profile cutoffs that route prompts between fast and frontier models.",
     },
   ],
   playground: [
     {
+      id: "pg-presets",
       selector: '[data-tour="starter-presets"]',
-      title: "Fire a 1-click preset",
-      body: "Test fast vs. frontier routing, semantic cache hits, aggressive token compression, and automatic PII redaction right inside Sandbox mode.",
-      requiresPlayground: true,
+      title: "1-click starter presets",
+      body: "Fire realistic prompts to test fast vs. frontier routing, semantic cache hits, compression, and PII redaction with zero API spend.",
     },
     {
+      id: "pg-composer",
       selector: '[data-tour="composer-controls"]',
-      title: "Model, profile & BYOK settings",
-      body: "Choose your target model, switch routing profiles (eco, balanced, quality, aggressive), or open Settings for SSE, cache bypass, and RAM-only BYOK keys.",
-      requiresPlayground: true,
+      title: "Model, profile & Pipeline Controls",
+      body: "Pick a target model, tune the routing profile (eco to aggressive), or open Settings to toggle SSE streaming, cache bypass, and route pinning.",
     },
     {
+      id: "pg-byok",
+      selector: '[data-tour="playground-mode"]',
+      title: "Live BYOK mode",
+      body: "Switch from zero-spend Sandbox to Live mode by entering your own provider key in RAM. Keys are never logged or stored by Bifrost.",
+    },
+    {
+      id: "pg-xray",
       selector: '[data-tour="pipeline-xray"]',
-      title: "Watch the 6-stage Pipeline X-Ray",
-      body: "Click any assistant turn to inspect its Guard, Redactor, Semantic Cache, Compressor, ONNX Router, and Upstream outcomes alongside raw X-Bifrost-* headers.",
-      requiresPlayground: true,
+      title: "6-stage Pipeline X-Ray",
+      body: "Select any assistant reply to inspect Guard, Redactor, Cache, Compressor, ONNX Router, and Upstream outcomes alongside raw X-Bifrost-* headers.",
+    },
+    {
+      id: "pg-connect",
+      selector: '[data-tour="connect-sdk"]',
+      title: "Connect any SDK or agent",
+      body: "Copy drop-in OpenAI-compatible snippets for Python, TypeScript, cURL, or agent frameworks pre-filled with your current model and profile.",
     },
   ],
   traces: [
     {
+      id: "traces-filters",
       selector: '[data-tour="traces-filters"]',
       title: "Filter & search request logs",
-      body: "Slice logs by trace ID, model name, cache tier (L1 / L2 / Miss), routing profile, or escalated requests.",
+      body: "Search across all stored traces by ID, model, or cache tier, and narrow results by routing profile or escalation status.",
     },
     {
+      id: "traces-table",
       selector: '[data-tour="traces-table"]',
-      title: "Spot downgrades & savings",
-      body: "Scan model transitions (e.g. gpt-4o → gpt-4o-mini), token reduction percentages, USD saved, and proportional overhead latency bars.",
-    },
-    {
-      title: "Open any row for its waterfall",
-      body: "Click any trace row to open the slide-over inspector showing a Gantt-style stage latency waterfall, redacted entity tags, and side-by-side compression diffs.",
+      title: "Request log table & detail drawer",
+      body: "Review model downgrades, token savings, and overhead latency. Click any row to open its slide-over drawer with stage timings and compression diffs.",
     },
   ],
   keys: [
     {
+      id: "keys-create",
       selector: '[data-tour="keys-create"]',
       title: "Mint scoped virtual keys",
-      body: "Issue bf_live_* API keys with custom per-minute RPM limits and hard daily USD budget caps for apps or AI agents.",
+      body: "In a private workspace, issue bf_live_* API keys with custom RPM rate limits and hard daily USD budget caps for apps or agents.",
     },
     {
+      id: "keys-trust",
       selector: '[data-tour="keys-trust"]',
-      title: "Zero plaintext secret storage",
-      body: "Raw virtual keys are shown once and stored strictly as SHA-256 hashes. Prompts are PII-redacted before caching or persistence.",
+      title: "Active key counts & limits",
+      body: "Track how many virtual keys are active versus revoked in this workspace. Sandbox keys stay read-only so shared demos cannot be disrupted.",
     },
     {
+      id: "keys-table",
       selector: '[data-tour="keys-table"]',
-      title: "Audit & revoke instantly",
-      body: "Track active vs. revoked prefixes, rate limits, and daily budgets. Revoking a key immediately returns 401 on subsequent proxy requests.",
+      title: "SHA-256 prefixes & revocation",
+      body: "Keys are shown once and stored strictly as SHA-256 hashes. Rotate or revoke any prefix to cut off access immediately with 401 responses.",
     },
   ],
 };
 
-const FULL_STEPS: WalkthroughStep[] = [
-  {
-    selector: '[data-tour="starter-presets"]',
-    title: "Try a 1-click starter preset",
-    body: "Fire realistic prompts to test fast vs. frontier routing, semantic caching, aggressive token compression, and PII redaction with zero API spend.",
-    requiresPlayground: true,
-  },
-  {
-    selector: '[data-tour="composer-controls"]',
-    title: "Switch model & routing profile",
-    body: "Pick your frontier model, tune the ONNX router threshold (eco, balanced, quality, aggressive), or open Settings for SSE, cache bypass, and in-memory BYOK.",
-    requiresPlayground: true,
-  },
-  {
-    selector: '[data-tour="pipeline-xray"]',
-    title: "Watch decisions in Pipeline X-Ray",
-    body: "Every request traces through 6 stages: Guard, Redactor, Semantic Cache, Compressor, ONNX Router, and Upstream. Inspect live scores, savings, and raw headers.",
-    requiresPlayground: true,
-  },
-  {
-    selector: '[data-tour="connect-sdk"]',
-    title: "Plug any AI agent into Bifrost",
-    body: "Open Connect SDK for drop-in Python, TypeScript, cURL, LangChain, and CrewAI snippets pre-filled with your selected model and profile.",
-    requiresPlayground: true,
-  },
-  {
-    selector: '[data-tour="nav-traces"]',
-    title: "Inspect waterfalls & mint keys",
-    body: "Drill into full stage latency waterfalls and compression diffs in Traces, then mint SHA-256-hashed virtual keys with RPM and daily budget caps.",
-  },
-];
-
 interface WalkthroughProps {
   open: boolean;
   activeTab: NavTab;
-  mode: WalkthroughMode;
-  onModeChange: (mode: WalkthroughMode) => void;
   onClose: () => void;
-  onEnsurePlayground: () => void;
 }
 
 interface SpotRect {
@@ -140,30 +118,86 @@ interface SpotRect {
   height: number;
 }
 
+const PAD = 6;
+const CARD_MAX_WIDTH = 348;
+const CARD_MARGIN = 12;
+
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
-export function Walkthrough({
-  open,
-  activeTab,
-  mode,
-  onModeChange,
-  onClose,
-  onEnsurePlayground,
-}: WalkthroughProps) {
+function getVisibleTarget(selector: string): HTMLElement | null {
+  if (typeof document === "undefined") return null;
+  const el = document.querySelector(selector) as HTMLElement | null;
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return null;
+  return el;
+}
+
+function getMountedSteps(tab: NavTab): WalkthroughStep[] {
+  return TAB_STEPS[tab].filter((s) => getVisibleTarget(s.selector) !== null);
+}
+
+function computeCardPos(
+  rect: SpotRect | null,
+  cardWidth: number,
+  cardHeight: number
+): { x: number; y: number } {
+  if (typeof window === "undefined") return { x: 0, y: 0 };
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+
+  if (!rect) {
+    return {
+      x: clamp((vw - cardWidth) / 2, CARD_MARGIN, vw - cardWidth - CARD_MARGIN),
+      y: clamp((vh - cardHeight) / 2, CARD_MARGIN, vh - cardHeight - CARD_MARGIN),
+    };
+  }
+
+  const spaceBelow = vh - (rect.top + rect.height);
+  const spaceAbove = rect.top;
+  const spaceLeft = rect.left;
+  const spaceRight = vw - (rect.left + rect.width);
+
+  let x: number;
+  let y: number;
+
+  if (spaceBelow >= cardHeight + 16) {
+    y = rect.top + rect.height + 12;
+    x = rect.left + rect.width / 2 - cardWidth / 2;
+  } else if (spaceAbove >= cardHeight + 16) {
+    y = rect.top - cardHeight - 12;
+    x = rect.left + rect.width / 2 - cardWidth / 2;
+  } else if (spaceLeft >= cardWidth + 24) {
+    y = rect.top + 8;
+    x = rect.left - cardWidth - 14;
+  } else if (spaceRight >= cardWidth + 24) {
+    y = rect.top + 8;
+    x = rect.left + rect.width + 14;
+  } else {
+    y = vh - cardHeight - 16;
+    x = (vw - cardWidth) / 2;
+  }
+
+  return {
+    x: clamp(Math.round(x), CARD_MARGIN, Math.max(CARD_MARGIN, vw - cardWidth - CARD_MARGIN)),
+    y: clamp(Math.round(y), CARD_MARGIN, Math.max(CARD_MARGIN, vh - cardHeight - CARD_MARGIN)),
+  };
+}
+
+export function Walkthrough({ open, activeTab, onClose }: WalkthroughProps) {
   const [stepIdx, setStepIdx] = useState(0);
+  const [visibleSteps, setVisibleSteps] = useState<WalkthroughStep[]>([]);
   const [rect, setRect] = useState<SpotRect | null>(null);
+  const [cardHeight, setCardHeight] = useState(176);
+  const [cardWidth, setCardWidth] = useState(CARD_MAX_WIDTH);
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const lastScrolledIdRef = useRef<string | null>(null);
 
-  const steps = mode === "full" ? FULL_STEPS : TAB_STEPS[activeTab];
-  const safeIdx = Math.min(stepIdx, steps.length - 1);
-  const step = steps[safeIdx];
-
-  useEffect(() => {
-    if (open) {
-      setStepIdx(0);
-    }
-  }, [open, mode, activeTab]);
+  const safeIdx = visibleSteps.length > 0 ? Math.min(stepIdx, visibleSteps.length - 1) : 0;
+  const step = visibleSteps[safeIdx] ?? null;
 
   const markSeenAndClose = useCallback(() => {
     try {
@@ -172,239 +206,310 @@ export function Walkthrough({
       // Ignore storage errors (private browsing)
     }
     setStepIdx(0);
+    lastScrolledIdRef.current = null;
     onClose();
   }, [onClose]);
 
-  const measureTarget = useCallback(() => {
-    if (!step.selector) {
-      setRect(null);
-      return;
-    }
-    const el = document.querySelector(step.selector) as HTMLElement | null;
-    if (!el) {
-      setRect(null);
-      return;
-    }
-    const r = el.getBoundingClientRect();
-    if (r.width === 0 || r.height === 0) {
-      setRect(null);
-      return;
-    }
-    setRect({
-      top: r.top - 6,
-      left: r.left - 6,
-      width: r.width + 12,
-      height: r.height + 12,
-    });
-  }, [step.selector]);
+  const syncLayout = useCallback(
+    (allowScroll = false) => {
+      if (!open) return;
+      const vw = window.innerWidth;
+      setCardWidth(Math.min(CARD_MAX_WIDTH, vw - CARD_MARGIN * 2));
 
+      const mounted = getMountedSteps(activeTab);
+      if (mounted.length === 0) {
+        setVisibleSteps([]);
+        setRect(null);
+        return;
+      }
+
+      setVisibleSteps((prev) => {
+        if (prev.length === mounted.length && prev.every((s, i) => s.id === mounted[i].id)) {
+          return prev;
+        }
+        return mounted;
+      });
+
+      const current = mounted[Math.min(stepIdx, mounted.length - 1)];
+      const el = getVisibleTarget(current.selector);
+      if (!el) {
+        setRect(null);
+        return;
+      }
+
+      const r = el.getBoundingClientRect();
+      if (allowScroll && lastScrolledIdRef.current !== current.id) {
+        lastScrolledIdRef.current = current.id;
+        const outsideViewport =
+          r.top < 16 ||
+          r.bottom > window.innerHeight - 16 ||
+          r.left < 16 ||
+          r.right > window.innerWidth - 16;
+        if (outsideViewport) {
+          el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+        }
+      }
+
+      setRect({
+        top: Math.round(r.top - PAD),
+        left: Math.round(r.left - PAD),
+        width: Math.round(r.width + PAD * 2),
+        height: Math.round(r.height + PAD * 2),
+      });
+    },
+    [open, activeTab, stepIdx]
+  );
+
+  // Reset step when opened or tab changes
+  useEffect(() => {
+    if (!open) {
+      lastScrolledIdRef.current = null;
+      return;
+    }
+    setStepIdx(0);
+    lastScrolledIdRef.current = null;
+  }, [open, activeTab]);
+
+  // Measure target when opened, tab changes, or step changes; close cleanly if no targets exist
   useEffect(() => {
     if (!open) return;
-    if (step.requiresPlayground) {
-      onEnsurePlayground();
-    }
-    const timer = window.setTimeout(measureTarget, 220);
-    const onResizeOrScroll = () => measureTarget();
-    window.addEventListener("resize", onResizeOrScroll);
-    window.addEventListener("scroll", onResizeOrScroll, true);
+
+    const timer = window.setTimeout(() => {
+      const mounted = getMountedSteps(activeTab);
+      if (mounted.length === 0) {
+        markSeenAndClose();
+        return;
+      }
+      syncLayout(true);
+    }, 60);
+
+    const scheduleMeasure = () => {
+      if (rafRef.current !== null) return;
+      rafRef.current = window.requestAnimationFrame(() => {
+        rafRef.current = null;
+        syncLayout(false);
+      });
+    };
+
+    window.addEventListener("resize", scheduleMeasure, { passive: true });
+    window.addEventListener("scroll", scheduleMeasure, { passive: true, capture: true });
+
     return () => {
       window.clearTimeout(timer);
-      window.removeEventListener("resize", onResizeOrScroll);
-      window.removeEventListener("scroll", onResizeOrScroll, true);
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      window.removeEventListener("resize", scheduleMeasure);
+      window.removeEventListener("scroll", scheduleMeasure, true);
     };
-  }, [open, step, measureTarget, onEnsurePlayground]);
+  }, [open, activeTab, stepIdx, syncLayout, markSeenAndClose]);
 
+  // Keep measured card height in sync for accurate edge-clamping
+  useLayoutEffect(() => {
+    if (!open || !cardRef.current) return;
+    const h = cardRef.current.offsetHeight;
+    if (h > 0 && h !== cardHeight) {
+      setCardHeight(h);
+    }
+  }, [open, step?.id, cardWidth, cardHeight]);
+
+  const handleNext = useCallback(() => {
+    if (safeIdx < visibleSteps.length - 1) {
+      setStepIdx(safeIdx + 1);
+    } else {
+      markSeenAndClose();
+    }
+  }, [safeIdx, visibleSteps.length, markSeenAndClose]);
+
+  const handleBack = useCallback(() => {
+    if (safeIdx > 0) {
+      setStepIdx(safeIdx - 1);
+    }
+  }, [safeIdx]);
+
+  // Keyboard navigation: ArrowRight/Enter (Next/Done), ArrowLeft (Back), Escape (Close)
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "Escape") {
+        e.preventDefault();
         markSeenAndClose();
       } else if (e.key === "ArrowRight") {
-        if (safeIdx < steps.length - 1) setStepIdx(safeIdx + 1);
-        else markSeenAndClose();
-      } else if (e.key === "ArrowLeft" && safeIdx > 0) {
-        setStepIdx(safeIdx - 1);
+        e.preventDefault();
+        handleNext();
+      } else if (e.key === "Enter") {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === "BUTTON" || tag === "A" || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+          return;
+        }
+        e.preventDefault();
+        handleNext();
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        handleBack();
       }
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [open, safeIdx, steps.length, markSeenAndClose]);
+  }, [open, handleNext, handleBack, markSeenAndClose]);
 
-  const cardWidth = 360;
-  const cardHeight = 225;
-  let cardStyle: React.CSSProperties = {
-    top: "50%",
-    left: "50%",
-    transform: "translate(-50%, -50%)",
-  };
+  const cardPos = useMemo(
+    () => computeCardPos(rect, cardWidth, cardHeight),
+    [rect, cardWidth, cardHeight]
+  );
 
-  if (rect && typeof window !== "undefined") {
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const safeWidth = Math.min(cardWidth, vw - 24);
-    const spaceBelow = vh - (rect.top + rect.height);
-    const spaceAbove = rect.top;
-    const spaceLeft = rect.left;
-    const spaceRight = vw - (rect.left + rect.width);
+  if (!open || !step) return null;
 
-    let top: number;
-    let left: number;
-
-    if (spaceBelow >= cardHeight + 16) {
-      top = rect.top + rect.height + 12;
-      left = clamp(rect.left + rect.width / 2 - safeWidth / 2, 12, vw - safeWidth - 12);
-    } else if (spaceAbove >= cardHeight + 16) {
-      top = rect.top - cardHeight - 12;
-      left = clamp(rect.left + rect.width / 2 - safeWidth / 2, 12, vw - safeWidth - 12);
-    } else if (spaceLeft >= safeWidth + 24) {
-      top = clamp(rect.top + 12, 12, vh - cardHeight - 12);
-      left = rect.left - safeWidth - 14;
-    } else if (spaceRight >= safeWidth + 24) {
-      top = clamp(rect.top + 12, 12, vh - cardHeight - 12);
-      left = rect.left + rect.width + 14;
-    } else {
-      top = clamp(vh - cardHeight - 16, 12, vh - cardHeight - 12);
-      left = clamp(vw / 2 - safeWidth / 2, 12, vw - safeWidth - 12);
-    }
-
-    cardStyle = {
-      top: clamp(top, 12, vh - cardHeight - 12),
-      left,
-      width: safeWidth,
-    };
-  }
+  const progressScale = (safeIdx + 1) / visibleSteps.length;
+  const isLast = safeIdx === visibleSteps.length - 1;
 
   return (
-    <AnimatePresence>
-      {open && (
-        <div
-          className="fixed inset-0 z-[55]"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Interactive walkthrough"
-        >
-          {rect ? (
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.16 }}
-              onClick={markSeenAndClose}
-              className="fixed rounded-xl ring-2 ring-emerald-500/80 transition-all duration-200"
-              style={{
-                top: rect.top,
-                left: rect.left,
-                width: rect.width,
-                height: rect.height,
-                boxShadow: "0 0 0 9999px rgba(0, 0, 0, 0.56)",
-              }}
-            />
-          ) : (
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.16 }}
-              onClick={markSeenAndClose}
-              className="fixed inset-0 bg-black/55"
-            />
-          )}
-
-          <motion.div
-            key={`${mode}-${activeTab}-${safeIdx}`}
-            initial={{ opacity: 0, y: 8, scale: 0.98 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 6, scale: 0.98 }}
-            transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-            style={cardStyle}
-            className="fixed z-10 w-[360px] max-w-[calc(100vw-24px)] rounded-xl border border-hairline-strong bg-surface p-4 shadow-2xl shadow-black/35"
+    <div
+      className="fixed inset-0 z-[55]"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`${TAB_LABELS[activeTab]} Guide`}
+    >
+      {/* Static low-cost dark scrim with SVG cutout mask (no 9999px box-shadow, no animated blur) */}
+      <div onClick={markSeenAndClose} className="animate-backdrop-in fixed inset-0">
+        {rect ? (
+          <svg
+            aria-hidden="true"
+            className="h-full w-full"
+            width="100%"
+            height="100%"
           >
-            {/* Mode Switcher Pill: Current Tab (3) vs Full 5-Step Tour */}
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex rounded-full border border-hairline bg-canvas p-0.5">
-                <button
-                  type="button"
-                  onClick={() => onModeChange("tab")}
-                  className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-medium transition-colors ${
-                    mode === "tab"
-                      ? "bg-action text-action-ink"
-                      : "text-ink-muted hover:text-ink"
-                  }`}
-                >
-                  {TAB_LABELS[activeTab]} (3)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onModeChange("full")}
-                  className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-medium transition-colors ${
-                    mode === "full"
-                      ? "bg-action text-action-ink"
-                      : "text-ink-muted hover:text-ink"
-                  }`}
-                >
-                  Full 5-Step Tour
-                </button>
-              </div>
-              <button
-                type="button"
-                onClick={markSeenAndClose}
-                aria-label="Close walkthrough"
-                className="rounded p-1 text-ink-faint transition-colors hover:bg-subtle hover:text-ink focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
+            <defs>
+              <mask id="bifrost-tour-mask">
+                <rect x="0" y="0" width="100%" height="100%" fill="white" />
+                <rect
+                  x="0"
+                  y="0"
+                  width={rect.width}
+                  height={rect.height}
+                  rx="12"
+                  fill="black"
+                  className="tour-gpu-pos"
+                  style={{ transform: `translate3d(${rect.left}px, ${rect.top}px, 0)` }}
+                />
+              </mask>
+            </defs>
+            <rect
+              x="0"
+              y="0"
+              width="100%"
+              height="100%"
+              fill="rgba(0, 0, 0, 0.55)"
+              mask="url(#bifrost-tour-mask)"
+            />
+          </svg>
+        ) : (
+          <div className="h-full w-full bg-black/55" />
+        )}
+      </div>
 
-            <div className="mt-3 flex items-center gap-2">
-              <span className="rounded border border-hairline bg-canvas px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-ink-muted">
-                {safeIdx + 1} / {steps.length}
-              </span>
-              <h3 className="text-sm font-semibold tracking-tight text-ink">{step.title}</h3>
-            </div>
-            <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">{step.body}</p>
-
-            <div className="mt-4 flex items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={markSeenAndClose}
-                className="rounded px-1 py-0.5 font-mono text-[11px] text-ink-faint transition-colors hover:text-ink focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
-              >
-                Close
-              </button>
-
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={safeIdx === 0}
-                  onClick={() => setStepIdx(Math.max(0, safeIdx - 1))}
-                  aria-label="Previous step"
-                  className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs disabled:opacity-40"
-                >
-                  <ArrowLeft className="h-3 w-3" />
-                  Back
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (safeIdx < steps.length - 1) setStepIdx(safeIdx + 1);
-                    else markSeenAndClose();
-                  }}
-                  className="btn-primary inline-flex items-center gap-1 px-2.5 py-1 text-xs"
-                >
-                  {safeIdx < steps.length - 1 ? (
-                    <>
-                      Next
-                      <ArrowRight className="h-3 w-3" />
-                    </>
-                  ) : (
-                    "Done"
-                  )}
-                </button>
-              </div>
-            </div>
-          </motion.div>
-        </div>
+      {/* Lightweight GPU-positioned highlight ring */}
+      {rect && (
+        <div
+          aria-hidden="true"
+          className="tour-gpu-pos pointer-events-none fixed left-0 top-0 rounded-xl ring-2 ring-emerald-500/80"
+          style={{
+            width: `${rect.width}px`,
+            height: `${rect.height}px`,
+            transform: `translate3d(${rect.left}px, ${rect.top}px, 0)`,
+          }}
+        />
       )}
-    </AnimatePresence>
+
+      {/* GPU-positioned popover card */}
+      <div
+        ref={cardRef}
+        className="tour-gpu-pos fixed left-0 top-0 z-10 overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-2xl shadow-black/25 dark:border-white/[0.08] dark:bg-[#111215] dark:shadow-black/50"
+        style={{
+          width: `${cardWidth}px`,
+          transform: `translate3d(${cardPos.x}px, ${cardPos.y}px, 0)`,
+        }}
+      >
+        {/* Slim 2px top progress track */}
+        <div className="h-[2px] w-full bg-zinc-200/80 dark:bg-white/[0.06]">
+          <div
+            className="h-full w-full origin-left bg-emerald-500 transition-transform duration-200 ease-out"
+            style={{ transform: `scaleX(${progressScale})` }}
+          />
+        </div>
+
+        <div className="p-4">
+          {/* Quiet header row */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                {TAB_LABELS[activeTab]} Guide
+              </span>
+              <span className="text-xs tabular-nums text-zinc-500">
+                {safeIdx + 1} of {visibleSteps.length}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={markSeenAndClose}
+              aria-label="Close guide"
+              className="rounded-md p-1 text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900 focus:outline-none focus-visible:ring-1 focus-visible:ring-emerald-500/50 dark:hover:bg-white/[0.06] dark:hover:text-zinc-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          {/* Step copy keyed by step.id for snappy directional fade+slide */}
+          <div key={step.id} className="animate-tour-step-in mt-3">
+            <h3 className="text-[13.5px] font-medium tracking-[-0.01em] text-zinc-900 dark:text-zinc-100">
+              {step.title}
+            </h3>
+            <p className="mt-1.5 text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
+              {step.body}
+            </p>
+          </div>
+
+          {/* Footer */}
+          <div className="mt-4 flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={markSeenAndClose}
+              className="rounded px-1 py-0.5 text-xs text-zinc-500 transition-colors hover:text-zinc-900 focus:outline-none focus-visible:ring-1 focus-visible:ring-emerald-500/50 dark:hover:text-zinc-200"
+            >
+              Skip
+            </button>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={safeIdx === 0}
+                onClick={handleBack}
+                aria-label="Previous step"
+                className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs active:scale-[0.98]"
+              >
+                <ArrowLeft className="h-3 w-3" />
+                Back
+              </button>
+              <button
+                type="button"
+                onClick={handleNext}
+                className="btn-primary inline-flex items-center gap-1 px-2.5 py-1 text-xs active:scale-[0.98]"
+              >
+                {isLast ? (
+                  "Done"
+                ) : (
+                  <>
+                    Next
+                    <ArrowRight className="h-3 w-3" />
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
   );
 }

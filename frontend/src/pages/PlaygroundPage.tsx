@@ -23,7 +23,6 @@ import {
   type BifrostProfile,
   type ChatMessage,
 } from "../lib/api";
-import { BifrostMark } from "../components/Sidebar";
 import { useToast } from "../components/Toast";
 import { Badge, CacheBadge } from "../components/Badge";
 import { PipelineXRay } from "../components/PipelineXRay";
@@ -76,39 +75,39 @@ interface StarterPreset {
 const STARTER_CARDS: StarterPreset[] = [
   {
     id: "simple-qa",
-    label: "Simple QA → Fast",
-    badge: "eco / balanced",
+    label: "Quick lookup",
+    badge: "fast",
     badgeTone: "emerald",
-    desc: "Routes a lightweight factual query to the fast tier.",
+    desc: "Short factual query routed to the low-latency tier.",
     prompt: "What is the capital of Japan? Answer in one short sentence.",
     profile: "balanced",
   },
   {
     id: "complex-proof",
-    label: "Complex Proof → Frontier",
+    label: "Algorithm proof",
     badge: "frontier",
     badgeTone: "neutral",
-    desc: "Triggers high complexity scoring and keeps the frontier model.",
+    desc: "Multi-step reasoning routed to the frontier tier.",
     prompt:
       "Prove rigorously that the halting problem is undecidable using diagonalization, then design a bounded static-analysis approximation for a distributed task scheduler and analyze its false-positive trade-offs.",
     profile: "balanced",
   },
   {
     id: "verbose-compress",
-    label: "Verbose Prompt → Compress",
-    badge: "aggressive",
+    label: "Prompt compression",
+    badge: "compress",
     badgeTone: "emerald",
-    desc: "Strips filler phrasing while preserving technical constraints.",
+    desc: "Trims boilerplate tokens before upstream dispatch.",
     prompt:
       "Hello there! I really hope you are doing well today. Could you please maybe basically just kind of help me summarize the really very important key differences between TCP and UDP in networking? Actually, I would literally appreciate it so much if you could keep it super concise and clear with bullet points. Thank you very much in advance!",
     profile: "aggressive",
   },
   {
     id: "pii-redaction",
-    label: "PII Redaction",
+    label: "PII redaction",
     badge: "guard",
     badgeTone: "amber",
-    desc: "Scrubs API keys, emails, and phone numbers before dispatch.",
+    desc: "Scrubs keys, emails, and secrets pre-upstream.",
     prompt:
       "Debug why our webhook failed for alice.smith@example.com (phone +1-415-555-0192). Auth used " +
       "sk-" +
@@ -501,6 +500,7 @@ export function PlaygroundPage({
           <div className="flex min-w-0 items-center gap-2">
             <button
               type="button"
+              data-tour="playground-mode"
               onClick={openByokSettings}
               title="Configure BYOK Live Mode"
               className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-medium transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong ${
@@ -589,25 +589,27 @@ export function PlaygroundPage({
         >
           {messages.length === 0 ? (
             <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col items-center justify-center px-4 py-10 sm:px-6">
-              <BifrostMark className="h-10 w-10" />
-              <h1 className="mt-4 text-center text-lg font-semibold tracking-tight text-ink sm:text-xl">
-                Test routing, semantic caching, and compression
+              <img
+                src="/logo.png"
+                alt="Bifrost"
+                className="h-12 w-12 rounded-xl object-contain ring-1 ring-zinc-900/10 dark:ring-white/15"
+              />
+              <h1 className="mt-4 text-center text-lg font-medium tracking-[-0.02em] text-zinc-900 dark:text-zinc-100">
+                Bifrost
               </h1>
-              <p className="mt-1.5 max-w-md text-center text-xs text-ink-muted">
-                Send multi-turn prompts through the live gateway and inspect every stage in the
-                Pipeline X-Ray rail.
+              <p className="mt-1 max-w-md text-center text-xs text-zinc-500">
+                OpenAI-compatible LLM routing gateway.
               </p>
               {!isLiveMode && (
-                <p className="mt-2 max-w-md text-center font-mono text-[11px] text-ink-faint">
-                  Zero-spend Sandbox active —{" "}
+                <p className="mt-1.5 text-center text-xs text-zinc-500">
+                  Sandbox mode ·{" "}
                   <button
                     type="button"
                     onClick={openByokSettings}
-                    className="font-medium text-ink underline decoration-hairline-strong underline-offset-2 transition-colors hover:text-positive hover:decoration-positive focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
+                    className="text-zinc-600 underline decoration-zinc-300 underline-offset-2 transition-colors hover:text-zinc-900 hover:decoration-zinc-500 focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong dark:text-zinc-400 dark:decoration-white/20 dark:hover:text-zinc-200 dark:hover:decoration-white/40"
                   >
-                    use your own OpenAI/Gemini key (RAM-only)
-                  </button>{" "}
-                  for live responses.
+                    Add API key
+                  </button>
                 </p>
               )}
 
@@ -617,19 +619,18 @@ export function PlaygroundPage({
                 className="mt-7 grid w-full grid-cols-1 gap-2.5 sm:grid-cols-2"
               >
                 {STARTER_CARDS.map((card) => (
-                  <motion.button
+                  <button
                     key={card.id}
                     type="button"
-                    whileTap={{ scale: 0.985 }}
                     onClick={() => void sendMessage(card.prompt, card.profile)}
-                    className="group flex flex-col justify-between rounded-xl border border-hairline bg-surface p-3.5 text-left transition-colors hover:border-hairline-strong hover:bg-subtle/60 focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
+                    className="group flex flex-col justify-between rounded-xl border border-hairline bg-surface p-3.5 text-left transition-colors duration-150 hover:border-zinc-300 hover:bg-zinc-50/80 active:scale-[0.98] focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong dark:hover:border-white/[0.16] dark:hover:bg-white/[0.03]"
                   >
                     <div>
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-ink">{card.label}</span>
+                        <span className="text-[13px] font-medium text-ink">{card.label}</span>
                         <Badge variant={card.badgeTone}>{card.badge}</Badge>
                       </div>
-                      <p className="mt-1.5 text-[11px] leading-relaxed text-ink-muted">
+                      <p className="mt-1 truncate text-xs text-zinc-500">
                         {card.desc}
                       </p>
                     </div>
@@ -637,43 +638,36 @@ export function PlaygroundPage({
                       <span className="truncate pr-2">&ldquo;{card.prompt.slice(0, 42)}…&rdquo;</span>
                       <ArrowRight className="h-3 w-3 shrink-0 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-ink" />
                     </div>
-                  </motion.button>
+                  </button>
                 ))}
               </div>
 
-              {/* 1-Click Paraphrase L2 Pill */}
-              <motion.button
+              {/* 1-Click Semantic Cache Paraphrase Pill */}
+              <button
                 type="button"
-                whileTap={{ scale: 0.97 }}
                 onClick={() =>
                   void sendMessage(PARAPHRASE_PRESET.prompt, PARAPHRASE_PRESET.profile, {
                     singleTurn: true,
                   })
                 }
-                className="mt-4 inline-flex items-center gap-2 rounded-full border border-emerald-600/25 bg-emerald-600/10 px-3.5 py-1.5 font-mono text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-600/15 focus:outline-none focus-visible:ring-1 focus-visible:ring-emerald-500/60 dark:border-emerald-500/25 dark:bg-emerald-500/10 dark:text-emerald-400"
+                className="mt-4 rounded-full border border-zinc-200 bg-zinc-50/50 px-3.5 py-1.5 text-xs font-medium text-zinc-600 transition-colors hover:border-zinc-300 hover:text-zinc-900 focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-zinc-400 dark:hover:border-white/[0.16] dark:hover:text-zinc-200"
               >
-                <Sparkles className="h-3.5 w-3.5" />
-                <span>{PARAPHRASE_PRESET.label}</span>
-                <span className="text-ink-faint">·</span>
-                <span className="text-[10px] opacity-80">Test semantic cache hit</span>
-              </motion.button>
+                Try semantic cache paraphrase →
+              </button>
             </div>
           ) : (
             <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-6 sm:px-6">
               {messages.map((msg) => {
                 if (msg.role === "user") {
                   return (
-                    <motion.div
+                    <div
                       key={msg.id}
-                      initial={{ opacity: 0, y: 6 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-                      className="flex justify-end"
+                      className="animate-row-in flex justify-end"
                     >
                       <div className="max-w-[82%] whitespace-pre-wrap break-words rounded-2xl border border-hairline bg-subtle px-4 py-2.5 text-[13.5px] leading-relaxed text-ink">
                         {msg.content}
                       </div>
-                    </motion.div>
+                    </div>
                   );
                 }
 
@@ -682,20 +676,21 @@ export function PlaygroundPage({
                 const redactions = msg.headers?.redactions ? Number(msg.headers.redactions) : 0;
 
                 return (
-                  <motion.article
+                  <article
                     key={msg.id}
-                    initial={{ opacity: 0, y: 6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
                     onClick={() => setSelectedId(msg.id)}
-                    className={`group flex cursor-pointer gap-3.5 rounded-xl border px-2.5 py-2.5 transition-colors sm:-mx-3 sm:px-3 ${
+                    className={`animate-row-in group flex cursor-pointer gap-3.5 rounded-xl border px-2.5 py-2.5 transition-colors duration-100 sm:-mx-3 sm:px-3 ${
                       isSelected
                         ? "border-hairline bg-surface/70"
                         : "border-transparent hover:bg-surface/40"
                     }`}
                     title="Click to inspect this turn in Pipeline X-Ray"
                   >
-                    <BifrostMark className="mt-0.5 h-6 w-6 shrink-0" />
+                    <img
+                      src="/logo.png"
+                      alt="Bifrost"
+                      className="mt-0.5 h-6 w-6 shrink-0 rounded-md object-contain"
+                    />
                     <div className="min-w-0 flex-1">
                       {msg.error ? (
                         <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-600 dark:text-rose-400">
@@ -720,7 +715,7 @@ export function PlaygroundPage({
                       )}
 
                       {(msg.headers || msg.elapsedMs !== null) && (
-                        <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10.5px] text-ink-faint">
+                        <div className="animate-row-in mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10.5px] text-ink-faint">
                           <div className="flex flex-wrap items-center gap-1.5">
                             {footerItems.map((item, idx) => (
                               <span
@@ -777,7 +772,7 @@ export function PlaygroundPage({
                         </div>
                       )}
                     </div>
-                  </motion.article>
+                  </article>
                 );
               })}
 
@@ -806,7 +801,7 @@ export function PlaygroundPage({
         {/* Composer-First Docked Bottom Box */}
         <div className="shrink-0 bg-gradient-to-t from-canvas via-canvas to-canvas/85 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-2 sm:px-6">
           <div className="mx-auto w-full max-w-3xl">
-            <div className="rounded-2xl border border-hairline bg-surface shadow-sm transition-all duration-150 focus-within:border-hairline-strong focus-within:ring-1 focus-within:ring-hairline-strong/60">
+            <div className="rounded-2xl border border-zinc-200 bg-surface transition-colors duration-150 focus-within:border-hairline-strong focus-within:ring-1 focus-within:ring-hairline-strong/60 dark:border-white/[0.08]">
               <textarea
                 ref={textareaRef}
                 rows={1}
@@ -911,7 +906,7 @@ export function PlaygroundPage({
                           exit={{ opacity: 0, y: 4, scale: 0.98 }}
                           transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
                           style={{ transformOrigin: "bottom left" }}
-                          className="absolute bottom-full left-0 z-40 mb-2 w-80 max-w-[calc(100vw-2rem)] divide-y divide-hairline overflow-hidden rounded-lg border border-hairline-strong bg-surface shadow-xl shadow-black/25 dark:shadow-black/60"
+                          className="absolute bottom-full left-0 z-40 mb-2 w-80 max-w-[calc(100vw-2rem)] divide-y divide-zinc-200 overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-xl dark:divide-white/[0.08] dark:border-white/[0.08] dark:bg-[#111215]"
                         >
                           {/* Profile selector for narrow screens */}
                           <div className="p-3 sm:hidden">
@@ -934,28 +929,28 @@ export function PlaygroundPage({
                             </div>
                           </div>
 
-                          <div className="space-y-2.5 p-3.5">
-                            <div className="font-mono text-[10px] uppercase tracking-wider text-ink-faint">
+                          <div className="p-3.5">
+                            <div className="mb-2 text-[10px] font-medium uppercase tracking-[0.08em] text-zinc-500">
                               Pipeline Controls
                             </div>
-                            <div className="flex flex-col gap-2">
+                            <div className="flex flex-col">
                               <Switch
                                 checked={stream}
                                 onChange={setStream}
                                 label="SSE Stream"
-                                accent="emerald"
+                                description="Token-by-token output"
                               />
                               <Switch
                                 checked={cacheBypass}
                                 onChange={setCacheBypass}
                                 label="Bypass Cache"
-                                accent="amber"
+                                description="Skip L1/L2 cache"
                               />
                               <Switch
                                 checked={routePin}
                                 onChange={setRoutePin}
                                 label="Pin Route"
-                                accent="ink"
+                                description="Force model tier"
                               />
                             </div>
                           </div>
@@ -968,9 +963,9 @@ export function PlaygroundPage({
                               </span>
                               {byokActive && <Badge variant="amber">ACTIVE</Badge>}
                             </div>
-                            <label className="block space-y-1">
-                              <span className="font-mono text-[10px] text-ink-muted">
-                                X-Provider-Key
+                            <label className="block">
+                              <span className="mb-1.5 block text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                                Provider API Key
                               </span>
                               <input
                                 ref={providerKeyInputRef}
@@ -979,12 +974,12 @@ export function PlaygroundPage({
                                 value={providerKey}
                                 onChange={(e) => setProviderKey(e.target.value)}
                                 placeholder="sk-..."
-                                className="input-field w-full font-mono text-xs"
+                                className="input-field w-full font-mono text-[13px]"
                               />
                             </label>
-                            <label className="block space-y-1">
-                              <span className="font-mono text-[10px] text-ink-muted">
-                                X-Upstream-URL (optional)
+                            <label className="block">
+                              <span className="mb-1.5 block text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                                Custom Upstream URL (optional)
                               </span>
                               <input
                                 type="url"
@@ -992,7 +987,7 @@ export function PlaygroundPage({
                                 value={upstreamUrl}
                                 onChange={(e) => setUpstreamUrl(e.target.value)}
                                 placeholder="https://api.openai.com/v1"
-                                className="input-field w-full font-mono text-xs"
+                                className="input-field w-full font-mono text-[13px]"
                               />
                             </label>
                             <p className="text-[10px] leading-relaxed text-ink-faint">
@@ -1013,26 +1008,24 @@ export function PlaygroundPage({
                   </span>
 
                   {running ? (
-                    <motion.button
+                    <button
                       type="button"
-                      whileTap={{ scale: 0.92 }}
                       onClick={handleStop}
                       aria-label="Stop generation"
-                      className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-action text-action-ink shadow-sm transition-colors hover:bg-action-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-hairline-strong"
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 font-medium text-white transition-all duration-150 ease-out hover:bg-zinc-800 active:scale-[0.96] focus:outline-none focus-visible:ring-2 focus-visible:ring-hairline-strong dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white"
                     >
                       <Square className="h-3 w-3 fill-current" />
-                    </motion.button>
+                    </button>
                   ) : (
-                    <motion.button
+                    <button
                       type="button"
-                      whileTap={{ scale: 0.92 }}
                       disabled={!input.trim()}
                       onClick={() => void sendMessage(input)}
                       aria-label="Send message"
-                      className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-action text-action-ink shadow-sm transition-all hover:bg-action-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-hairline-strong disabled:cursor-not-allowed disabled:opacity-30"
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 font-medium text-white transition-all duration-150 ease-out hover:bg-zinc-800 active:scale-[0.96] focus:outline-none focus-visible:ring-2 focus-visible:ring-hairline-strong disabled:cursor-not-allowed disabled:opacity-30 disabled:active:scale-100 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white"
                     >
                       <ArrowUp className="h-4 w-4" />
-                    </motion.button>
+                    </button>
                   )}
                 </div>
               </div>

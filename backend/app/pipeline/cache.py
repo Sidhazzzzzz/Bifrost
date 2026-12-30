@@ -19,17 +19,20 @@ DEFAULT_CACHE_TTL_SECONDS = 3600
 MAX_L2_ENTRIES_PER_TENANT = 2000
 MAX_GLOBAL_L2_ENTRIES = 1000
 MAX_L2_QUERY_CHARS = 1600
-MAX_L2_CONVERSATION_MESSAGES = 4
+MIN_L2_QUERY_CHARS = 15
+MIN_L2_QUERY_WORDS = 3
+MAX_L2_CONVERSATION_MESSAGES = 1
 DEFAULT_SIMILARITY_THRESHOLD = 0.92
 MAX_BYPASS_TEMPERATURE = 0.3
 
 PROFILE_SIMILARITY_THRESHOLDS: dict[str, float] = {
-    "eco": 0.88,
+    "eco": 0.90,
     "balanced": 0.92,
-    "aggressive": 0.88,
+    "aggressive": 0.90,
     "quality": 0.95,
     "default": DEFAULT_SIMILARITY_THRESHOLD,
 }
+_NON_CACHEABLE_FINISH_REASONS = frozenset({"error", "content_filter"})
 
 logger = structlog.get_logger("bifrost.cache")
 
@@ -112,6 +115,7 @@ def _compute_scope_id(
     messages: Sequence[dict[str, Any]],
     *,
     mode: str = "sandbox",
+    route_mode: str = "auto",
     upstream_host: str = "",
     temperature: Any = None,
     top_p: Any = None,
@@ -147,6 +151,8 @@ def _compute_scope_id(
         system_hash,
         params,
     ]
+    if (route_mode or "").strip().lower() == "pinned":
+        scope_tuple.append("pinned")
     return hashlib.sha256(_canonical_json(scope_tuple).encode("utf-8")).hexdigest()
 
 
@@ -159,15 +165,34 @@ def _non_system_query_length(messages: Sequence[dict[str, Any]]) -> int:
     return len("\n".join(parts).strip())
 
 
+def _latest_user_text(messages: Sequence[dict[str, Any]]) -> str:
+    for message in reversed(messages):
+        if message.get("role") == "user":
+            return _message_text(message).strip()
+    return ""
+
+
 def _l2_eligible(messages: Sequence[dict[str, Any]], query_text: str) -> bool:
     if not query_text:
         return False
-    if _non_system_query_length(messages) > MAX_L2_QUERY_CHARS:
+    non_system = [m for m in messages if m.get("role") != "system"]
+    # Never mix multi-turn history into L2 embeddings; allow L1 exact match only.
+    if len(non_system) != MAX_L2_CONVERSATION_MESSAGES:
+        return False
+    if non_system[0].get("role") != "user":
+        return False
+    user_text = _latest_user_text(non_system)
+    if len(user_text) < MIN_L2_QUERY_CHARS:
+        return False
+    if len(user_text.split()) < MIN_L2_QUERY_WORDS:
+        return False
+    if len(user_text) > MAX_L2_QUERY_CHARS:
+        return False
+    if _non_system_query_length(non_system) > MAX_L2_QUERY_CHARS:
         return False
     if _has_non_text_content(messages):
         return False
-    turn_count = sum(1 for m in messages if m.get("role") != "system")
-    return turn_count <= MAX_L2_CONVERSATION_MESSAGES
+    return True
 
 
 def _compute_messages_hash(messages: Sequence[dict[str, Any]]) -> str:
@@ -207,10 +232,38 @@ def _encode_vector(vec: np.ndarray) -> str:
     return base64.b64encode(np.asarray(vec, dtype=np.float32).tobytes()).decode("ascii")
 
 
-def _decode_vector(raw: str) -> np.ndarray:
+def _decode_vector(raw: str) -> np.ndarray | None:
     arr = np.frombuffer(base64.b64decode(raw.encode("ascii")), dtype=np.float32).copy()
+    if arr.size == 0 or not bool(np.isfinite(arr).all()):
+        return None
     norm = float(np.linalg.norm(arr))
-    return arr / norm if norm > 0.0 else arr
+    if norm <= 0.0 or not np.isfinite(norm):
+        return None
+    return arr / norm
+
+
+def _is_cacheable_completion(
+    completion: Any,
+    finish_reasons: Sequence[str] | None = None,
+) -> bool:
+    if not isinstance(completion, dict):
+        return False
+    if completion.get("error"):
+        return False
+    if not _extract_completion_text(completion):
+        return False
+    if finish_reasons:
+        if any(str(r).strip().lower() in _NON_CACHEABLE_FINISH_REASONS for r in finish_reasons):
+            return False
+    choices = completion.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            reason = choice.get("finish_reason")
+            if isinstance(reason, str) and reason.strip().lower() in _NON_CACHEABLE_FINISH_REASONS:
+                return False
+    return True
 
 
 def _extract_completion_text(completion: dict[str, Any]) -> str:
@@ -388,10 +441,13 @@ class SemanticCache:
                         expires_at = float(data.get("expires_at", now + self._ttl_seconds))
                         if expires_at <= now:
                             continue
+                        vec = _decode_vector(data["vector"])
+                        if vec is None:
+                            continue
                         entry = _VectorEntry(
                             entry_id=data["entry_id"],
                             scope_id=data["scope_id"],
-                            vector=_decode_vector(data["vector"]),
+                            vector=vec,
                             payload=data["payload"],
                             expires_at=expires_at,
                         )
@@ -408,6 +464,7 @@ class SemanticCache:
         profile: str,
         messages: Sequence[dict[str, Any]],
         mode: str = "sandbox",
+        route_mode: str = "auto",
         upstream_host: str = "",
         temperature: Any = None,
         top_p: Any = None,
@@ -425,6 +482,7 @@ class SemanticCache:
             profile,
             messages,
             mode=mode,
+            route_mode=route_mode,
             upstream_host=upstream_host,
             temperature=temperature,
             top_p=top_p,
@@ -478,9 +536,33 @@ class SemanticCache:
         if not candidates:
             return CacheLookupResult(status="MISS")
 
-        query_vec = await self._embedder.embed(query_text)
+        try:
+            query_vec = await self._embedder.embed(query_text)
+        except Exception as exc:
+            logger.warning("cache_l2_embed_failed", tenant_id=tenant_id, error=str(exc))
+            return CacheLookupResult(status="MISS")
+
+        query_vec = np.asarray(query_vec, dtype=np.float32)
+        if query_vec.size == 0 or not bool(np.isfinite(query_vec).all()):
+            logger.warning("cache_l2_invalid_vector", tenant_id=tenant_id)
+            return CacheLookupResult(status="MISS")
+        q_norm = float(np.linalg.norm(query_vec))
+        if q_norm <= 0.0 or not np.isfinite(q_norm):
+            return CacheLookupResult(status="MISS")
+        query_vec = query_vec / q_norm
+
+        candidates = [
+            item
+            for item in candidates
+            if item.vector.shape == query_vec.shape and bool(np.isfinite(item.vector).all())
+        ]
+        if not candidates:
+            return CacheLookupResult(status="MISS", vector=query_vec)
+
         matrix = np.stack([item.vector for item in candidates], axis=0)
         sims = matrix @ query_vec
+        if not bool(np.isfinite(sims).all()):
+            return CacheLookupResult(status="MISS", vector=query_vec)
         best_idx = int(np.argmax(sims))
         best_sim = float(sims[best_idx])
 
@@ -517,6 +599,7 @@ class SemanticCache:
         tokens_out: int,
         finish_reasons: list[str] | None = None,
         mode: str = "sandbox",
+        route_mode: str = "auto",
         upstream_host: str = "",
         temperature: Any = None,
         top_p: Any = None,
@@ -529,7 +612,7 @@ class SemanticCache:
         seed: Any = None,
         vector: np.ndarray | None = None,
     ) -> None:
-        if not _extract_completion_text(completion):
+        if not _is_cacheable_completion(completion, finish_reasons):
             return
 
         scope_id = _compute_scope_id(
@@ -538,6 +621,7 @@ class SemanticCache:
             profile,
             messages,
             mode=mode,
+            route_mode=route_mode,
             upstream_host=upstream_host,
             temperature=temperature,
             top_p=top_p,
@@ -584,6 +668,15 @@ class SemanticCache:
             except Exception as exc:
                 logger.warning("cache_l2_embed_failed", tenant_id=tenant_id, error=str(exc))
                 return
+
+        vec = np.asarray(vec, dtype=np.float32)
+        if vec.size == 0 or not bool(np.isfinite(vec).all()):
+            logger.warning("cache_l2_invalid_vector", tenant_id=tenant_id)
+            return
+        v_norm = float(np.linalg.norm(vec))
+        if v_norm <= 0.0 or not np.isfinite(v_norm):
+            return
+        vec = vec / v_norm
 
         now = time.time()
         expires_at = now + self._ttl_seconds

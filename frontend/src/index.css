@@ -3,6 +3,7 @@
 @tailwind utilities;
 
 :root {
+  color-scheme: light;
   --bg-canvas: #fafafa;
   --bg-surface: #ffffff;
   --bg-subtle: #f4f4f5;
@@ -18,17 +19,18 @@
   --semantic-positive-soft: rgba(5, 150, 105, 0.1);
   --semantic-warning: #d97706;
   --semantic-danger: #e11d48;
-  --scroll-track: #fafafa;
-  --scroll-thumb: #d4d4d8;
-  --scroll-thumb-hover: #a1a1aa;
+  --scroll-track: transparent;
+  --scroll-thumb: rgba(0, 0, 0, 0.15);
+  --scroll-thumb-hover: rgba(0, 0, 0, 0.28);
 }
 
 .dark {
+  color-scheme: dark;
   --bg-canvas: #09090b;
   --bg-surface: #111113;
   --bg-subtle: #18181b;
-  --border-hairline: #27272a;
-  --border-strong: #3f3f46;
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
   --text-primary: #fafafa;
   --text-muted: #a1a1aa;
   --text-faint: #71717a;
@@ -39,9 +41,9 @@
   --semantic-positive-soft: rgba(16, 185, 129, 0.12);
   --semantic-warning: #f59e0b;
   --semantic-danger: #f43f5e;
-  --scroll-track: #09090b;
-  --scroll-thumb: #27272a;
-  --scroll-thumb-hover: #3f3f46;
+  --scroll-track: transparent;
+  --scroll-thumb: rgba(255, 255, 255, 0.12);
+  --scroll-thumb-hover: rgba(255, 255, 255, 0.24);
 }
 
 @layer base {
@@ -57,6 +59,16 @@
   * {
     border-color: var(--border-hairline);
   }
+
+  ::selection {
+    background-color: rgba(16, 185, 129, 0.2);
+    color: #09090b;
+  }
+
+  .dark ::selection {
+    background-color: rgba(16, 185, 129, 0.25);
+    color: #d1fae5;
+  }
 }
 
 @layer components {
@@ -69,19 +81,138 @@
   }
 
   .input-field {
-    @apply rounded-md border border-hairline bg-canvas px-2.5 py-1.5 text-sm text-ink placeholder:text-ink-faint outline-none transition-colors focus:border-hairline-strong;
+    @apply rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-[13px] text-ink placeholder:text-zinc-400 transition-colors focus:border-zinc-400 focus:outline-none focus:ring-2 focus:ring-zinc-900/5 dark:border-white/[0.09] dark:bg-white/[0.03] dark:placeholder:text-zinc-600 dark:focus:border-white/25 dark:focus:ring-white/[0.06];
   }
 
   .btn-primary {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-md bg-action px-3 py-1.5 text-xs font-medium text-action-ink shadow-sm transition-all duration-150 hover:bg-action-hover hover:shadow disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none;
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white transition-all duration-150 ease-out hover:bg-zinc-800 active:scale-[0.98] dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white disabled:cursor-not-allowed disabled:opacity-40 disabled:active:scale-100;
   }
 
   .btn-secondary {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-hairline bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-muted transition-colors duration-150 hover:border-hairline-strong hover:bg-subtle hover:text-ink disabled:cursor-not-allowed disabled:opacity-40;
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-zinc-200 bg-transparent px-2.5 py-1.5 text-xs font-medium text-ink-muted transition-all duration-150 ease-out hover:bg-zinc-100 hover:text-ink active:scale-[0.98] dark:border-white/[0.1] dark:hover:bg-white/[0.04] disabled:cursor-not-allowed disabled:opacity-40 disabled:active:scale-100;
   }
 
   .kbd-cap {
     @apply inline-flex h-[18px] min-w-[18px] items-center justify-center rounded border border-hairline-strong bg-subtle px-1 font-mono text-[10px] leading-none text-ink-muted;
+  }
+}
+
+/* GPU-composited SaaS micro-animations */
+@keyframes bifrost-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes bifrost-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes bifrost-page-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes bifrost-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes bifrost-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes bifrost-tour-step-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-modal-in {
+  animation: bifrost-modal-in 160ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-backdrop-in {
+  animation: bifrost-backdrop-in 140ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-page-in {
+  animation: bifrost-page-in 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-row-in {
+  animation: bifrost-row-in 160ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-toast-in {
+  animation: bifrost-toast-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-tour-step-in {
+  animation: bifrost-tour-step-in 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.tour-gpu-pos {
+  will-change: transform;
+  transition:
+    transform 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 160ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-modal-in,
+  .animate-backdrop-in,
+  .animate-page-in,
+  .animate-row-in,
+  .animate-toast-in,
+  .animate-tour-step-in {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  .tour-gpu-pos {
+    transition-duration: 0.01ms !important;
+  }
+
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
   }
 }
 
