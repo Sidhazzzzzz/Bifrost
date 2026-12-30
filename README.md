@@ -30,10 +30,6 @@
 | :---: | :---: | :---: | :---: |
 | Simulated Cost Reduction | P50 Gateway Overhead | L1+L2 Cache Hit Rate | Synthetic PII Recall |
 
----
-
-## Dashboard Preview
-
 <!--
 <p align="center">
   <img src="docs/screenshots/playground.png" alt="Bifrost Playground" width="49%" />
@@ -41,7 +37,7 @@
 </p>
 -->
 
-<sub>Screenshots pending live deployment. Includes four views: <strong>Playground</strong> (streaming SSE + Pipeline X-Ray), <strong>Overview</strong> (spend, latency, cache hit rate), <strong>Traces</strong> (search, routing, redaction logs), and <strong>API Keys</strong> (virtual keys, RPM, budgets).</sub>
+<sub>Screenshots pending live deployment. Four console views: <strong>Playground</strong>, <strong>Overview</strong>, <strong>Traces</strong>, and <strong>API Keys</strong>.</sub>
 
 ---
 
@@ -88,32 +84,93 @@ flowchart TD
 
 ## Core Capabilities
 
-| Capability | How It Works |
-| :--- | :--- |
-| **2-Tier Semantic Caching** | L1 exact match in Redis + L2 cosine similarity using `fastembed` (`BAAI/bge-small-en-v1.5`) over a global in-memory ring buffer capped at 1,000 entries with LRU eviction and Redis `MGET` hydration. |
-| **ONNX Complexity Router** | `~5.5 KB` (`5,466` bytes) L2-regularized logistic router (`router.onnx`) combining 384-d `bge-small` embeddings with 6 standardized structural features to pick `fast` vs. `frontier` models. Supports 4 profile thresholds (`quality`, `balanced`, `eco`, `aggressive`), a `0.08` escalation band, and auto-escalation for `tools` / legacy `functions`. |
-| **Zero-Storage BYOK & Virtual Keys** | `X-Provider-Key` stays in memory only and is scrubbed from `structlog` processors. Virtual `bf_live_*` keys store only SHA-256 digests (`key_hash`) with prefix indexing, soft revocation, Redis sliding-window RPM limits (fail-open on Redis outage), and daily USD budget caps. |
-| **PII & Secret Redaction** | Strips API keys, JWTs, emails, phone numbers, and Luhn-valid cards before cache/upstream dispatch. Runs in bounded linear time off the event loop (`asyncio.to_thread`) without mangling valid JSON payloads in tool calls. |
-| **SSRF Protection & DNS Pinning** | Custom `X-Upstream-URL` targets allow `http`/`https` only, resolve DNS asynchronously, reject non-global IPs (`not ip.is_global` — blocking loopback, RFC 1918, link-local/metadata, and CGNAT `100.64.0.0/10`), and pin the resolved IP over HTTP/1.1 to close DNS TOCTOU without breaking HTTP/2 `:authority`. |
-| **Zero-Buffer SSE & Circuit Breakers** | Streams responses with zero buffering and per-provider circuit breakers (`CLOSED` → `OPEN` after 5 consecutive 5xx/timeout failures → `HALF_OPEN` after 30s). Releases probes cleanly on `CancelledError` / `GeneratorExit` and skips cache writes on incomplete streams. |
+| Capability | Implementation | Key Spec |
+| :--- | :--- | :--- |
+| **2-Tier Semantic Caching** | Redis L1 exact + `fastembed` (`BAAI/bge-small-en-v1.5`) L2 cosine | 1,000-entry global LRU ring, Redis `MGET` hydration |
+| **ONNX Complexity Router** | `router.onnx` L2 logistic (384-d + 6 structural features) | `~5.5 KB` (`5,466` B), 4 profiles, `0.08` escalation band, `tools`/`functions` auto-escalate |
+| **BYOK & Virtual Keys** | RAM-only `X-Provider-Key` + SHA-256 `bf_live_*` (`key_hash`) | Log-scrubbed, soft revoke, Redis RPM (fail-open), daily USD caps |
+| **PII & Secret Redaction** | API keys, JWTs, emails, phones, Luhn-valid cards | Linear-time `asyncio.to_thread`, preserves valid tool-call JSON |
+| **SSRF & DNS Pinning** | `http`/`https` only, async DNS resolution | Blocks `not ip.is_global` (loopback, RFC 1918, metadata, CGNAT `100.64.0.0/10`), HTTP/1.1 IP pin |
+| **SSE & Circuit Breakers** | Zero-buffer streaming, per-provider state machine | `OPEN` after 5 failures, `HALF_OPEN` 30s; safe probe release, skips incomplete cache writes |
 
 ---
 
 ## Tech Stack
 
-| Layer | Stack | Role |
-| :--- | :--- | :--- |
-| **Backend** | Python `3.12+`, FastAPI, Uvicorn, Pydantic v2, `httpx` (HTTP/2), `structlog`, `tiktoken` | Async OpenAI-compatible proxy, guardrails, telemetry |
-| **ML & Routing** | `onnxruntime`, `fastembed` (`BAAI/bge-small-en-v1.5`), NumPy (`scikit-learn` + `skl2onnx` train-only) | Embeddings, L2 similarity cache, complexity routing |
-| **Data & Cache** | PostgreSQL 16 (`asyncpg`), SQLite (`aiosqlite` for tests), SQLAlchemy async, Redis 7 | Tenants, virtual keys, request traces, L1 cache, RPM/budget state |
-| **Frontend** | React 18, TypeScript, Vite, Tailwind CSS, `motion/react`, Recharts, Lucide | Observability dashboard and streaming SSE playground |
-| **Infra & Deploy** | Docker Compose, GitHub Actions CI, Render Blueprint (`render.yaml`), Cloudflare Pages | Single-worker (`WEB_CONCURRENCY=1`) bounded-memory hosting |
+| Layer | Stack |
+| :--- | :--- |
+| **Backend** | Python `3.12+`, FastAPI, Uvicorn, Pydantic v2, `httpx` (HTTP/2), `structlog`, `tiktoken` |
+| **ML & Routing** | `onnxruntime`, `fastembed` (`BAAI/bge-small-en-v1.5`), NumPy (`scikit-learn` + `skl2onnx` train-only) |
+| **Data & Cache** | PostgreSQL 16 (`asyncpg`), SQLite (`aiosqlite` tests), SQLAlchemy async, Redis 7 |
+| **Frontend** | React 18, TypeScript, Vite, Tailwind CSS, `motion/react`, Recharts, Lucide |
+| **Infra & Deploy** | Docker Compose, GitHub Actions CI, Render (`render.yaml`), Cloudflare Pages (`WEB_CONCURRENCY=1`) |
+
+---
+
+## Quickstart
+
+```bash
+# 1. Start backend, Postgres 16, and Redis 7
+docker compose up -d --build
+
+# 2. Configure and start the React dashboard
+cd frontend && cp .env.example .env && npm install && npm run dev
+```
+
+Point any OpenAI SDK client at `http://localhost:8000/v1` (dashboard at `http://localhost:5173`):
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="bf_sandbox")
+resp = client.chat.completions.create(
+    model="gpt-4o",
+    messages=[{"role": "user", "content": "What is the capital of France?"}],
+    extra_headers={"X-Bifrost-Profile": "balanced"},
+)
+```
+
+<details>
+<summary><strong>Request &amp; Response Telemetry Headers</strong></summary>
+
+| Request Header | Purpose |
+| :--- | :--- |
+| `X-Provider-Key` | Optional BYOK API key (kept in RAM only, scrubbed from logs). |
+| `X-Upstream-URL` | Optional OpenAI-compatible base URL (SSRF-validated + DNS-pinned). |
+| `X-Bifrost-Profile` | Routing/compression profile: `quality`, `balanced`, `eco`, or `aggressive`. |
+| `X-Bifrost-Cache-Bypass` | Set to `true` to skip L1/L2 cache lookup. |
+| `X-Bifrost-Route` | Set to `pinned` to disable auto-routing and force the requested model. |
+
+| Response Header | Description |
+| :--- | :--- |
+| `X-Bifrost-Trace-Id` | Unique trace identifier stored in Postgres. |
+| `X-Bifrost-Mode` | Execution mode (`sandbox` or `live`). |
+| `X-Bifrost-Cache` | Cache outcome (`L1_EXACT`, `L2_SEMANTIC`, or `MISS`). |
+| `X-Bifrost-Similarity` | Cosine similarity score on cache hit. |
+| `X-Bifrost-Model-Served` | Actual model selected (`fast` or `frontier` tier). |
+| `X-Bifrost-Tokens-Saved` | Input tokens avoided via cache hits and/or compression. |
+| `X-Bifrost-Cost-Saved-Usd` | Estimated USD saved vs. unrouted requested-model baseline. |
+| `X-Bifrost-Overhead-Ms` | Gateway pipeline overhead in milliseconds. |
+| `X-Bifrost-Redactions` | Count of PII/secret spans redacted. |
+| `X-Bifrost-Complexity-Score` | ONNX router complexity score (`0.00–1.00`). |
+| `X-Bifrost-Escalated` | Whether the request escalated to the frontier tier. |
+
+</details>
+
+<details>
+<summary><strong>Production Deployment</strong></summary>
+
+1. **Database & Cache:** Provision Postgres (Neon/Supabase) with `postgresql+asyncpg://...` and Redis (Upstash) with `rediss://...`.
+2. **Backend (Render):** Deploy with [render.yaml](render.yaml). Builds `backend/Dockerfile` with `PRELOAD_MODELS=true` (pre-warming `BAAI/bge-small-en-v1.5`, `o200k_base`, and `cl100k_base` into `/app/.cache`), pins `WEB_CONCURRENCY=1`, and checks `/health/live` (`GET` and `HEAD`). Set `DATABASE_URL`, `REDIS_URL`, and `CORS_ORIGINS` (e.g., `["https://your-app.pages.dev"]`). `ADMIN_API_KEY` auto-generates.
+3. **Frontend (Cloudflare Pages):** Root `frontend/`, build command `npm run build`, output directory `dist`, `VITE_API_BASE_URL` set to your Render URL. Security headers are included via [frontend/public/_headers](frontend/public/_headers).
+
+</details>
 
 ---
 
 ## Benchmarks
 
-Measured against the running Docker Compose stack (`http://backend:8000`) via `python backend/benchmarks/run_benchmark.py --url http://backend:8000` (`balanced` profile, `gpt-4o` baseline, `fastembed`, sandbox mode). Raw output: [results.json](backend/benchmarks/results.json).
+Measured against `http://backend:8000` via `python backend/benchmarks/run_benchmark.py --url http://backend:8000` (`balanced` profile, `gpt-4o` baseline, `fastembed`, sandbox mode). Raw output: [results.json](backend/benchmarks/results.json).
 
 | Metric | Result |
 | :--- | :--- |
@@ -158,73 +215,11 @@ Trained via [train_router.py](backend/ml/train_router.py) on **624 balanced prom
 
 ---
 
-## Quickstart
-
-```bash
-# 1. Start backend, Postgres 16, and Redis 7
-docker compose up -d --build
-
-# 2. Configure and start the React dashboard
-cd frontend && cp .env.example .env && npm install && npm run dev
-```
-
-Open `http://localhost:5173` for the dashboard, or point any OpenAI SDK client straight at `http://localhost:8000/v1`:
-
-```python
-from openai import OpenAI
-
-client = OpenAI(base_url="http://localhost:8000/v1", api_key="bf_sandbox")
-resp = client.chat.completions.create(
-    model="gpt-4o",
-    messages=[{"role": "user", "content": "What is the capital of France?"}],
-    extra_headers={"X-Bifrost-Profile": "balanced"},
-)
-```
-
-<details>
-<summary><strong>Request &amp; Response Telemetry Headers</strong></summary>
-
-Pass BYOK credentials via request headers without storing provider keys server-side:
-
-| Request Header | Purpose |
-| :--- | :--- |
-| `X-Provider-Key` | Optional BYOK API key (kept in RAM only, scrubbed from logs). |
-| `X-Upstream-URL` | Optional OpenAI-compatible base URL (SSRF-validated + DNS-pinned). |
-| `X-Bifrost-Profile` | Routing/compression profile: `quality`, `balanced`, `eco`, or `aggressive`. |
-| `X-Bifrost-Cache-Bypass` | Set to `true` to skip L1/L2 cache lookup. |
-| `X-Bifrost-Route` | Set to `pinned` to disable auto-routing and force the requested model. |
-
-Every `/v1/chat/completions` response includes:
-
-| Response Header | Description |
-| :--- | :--- |
-| `X-Bifrost-Trace-Id` | Unique trace identifier stored in Postgres. |
-| `X-Bifrost-Mode` | Execution mode (`sandbox` or `live`). |
-| `X-Bifrost-Cache` | Cache outcome (`L1_EXACT`, `L2_SEMANTIC`, or `MISS`). |
-| `X-Bifrost-Similarity` | Cosine similarity score on cache hit. |
-| `X-Bifrost-Model-Served` | Actual model selected (`fast` or `frontier` tier). |
-| `X-Bifrost-Tokens-Saved` | Input tokens avoided via cache hits and/or compression. |
-| `X-Bifrost-Cost-Saved-Usd` | Estimated USD saved vs. unrouted requested-model baseline. |
-| `X-Bifrost-Overhead-Ms` | Gateway pipeline overhead in milliseconds. |
-| `X-Bifrost-Redactions` | Count of PII/secret spans redacted. |
-| `X-Bifrost-Complexity-Score` | ONNX router complexity score (`0.00–1.00`). |
-| `X-Bifrost-Escalated` | Whether the request escalated to the frontier tier. |
-
-</details>
-
-### Deployment
-
-1. **Database & Cache:** Provision Postgres (Neon/Supabase) with `postgresql+asyncpg://...` and Redis (Upstash) with `rediss://...`.
-2. **Backend (Render):** Deploy with [render.yaml](render.yaml). Builds `backend/Dockerfile` with `PRELOAD_MODELS=true` (pre-warming `BAAI/bge-small-en-v1.5`, `o200k_base`, and `cl100k_base` into `/app/.cache`), pins `WEB_CONCURRENCY=1`, and checks `/health/live` (`GET` and `HEAD`). Set `DATABASE_URL`, `REDIS_URL`, and `CORS_ORIGINS` (e.g., `["https://your-app.pages.dev"]`). `ADMIN_API_KEY` auto-generates.
-3. **Frontend (Cloudflare Pages):** Root `frontend/`, build command `npm run build`, output directory `dist`, `VITE_API_BASE_URL` set to your Render URL. Security headers are included via [frontend/public/_headers](frontend/public/_headers).
-
----
-
 <a id="security-architecture"></a>
 ## Security & Verification
 
 <details>
-<summary><strong>OWASP Hardening &amp; Tenant Isolation Details</strong></summary>
+<summary><strong>OWASP Hardening &amp; Tenant Isolation</strong></summary>
 
 - **Security Headers & CORS:** Pure ASGI middleware sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`, and strict API `Content-Security-Policy` on JSON responses. Explicit CORS method/header allowlists, `--no-server-header` on Uvicorn, and a 2 MB request body cap (`413`).
 - **Tenant & Workspace Isolation:** Every cache key scopes on `(tenant_id, mode, upstream_host, model_requested, profile, system_prompt_hash, sampling_params)`. Anonymous sandbox mode is read-only for keys, omits prompt previews on trace reads, and rate-limits by client IP. Self-serve **Private Workspaces** (`POST /api/workspaces`, IP rate-limited at 5/min) provision isolated `bf_live_*` tenants with `owner` vs. `member` key RBAC and atomic key rotation (`POST /api/keys/{key_id}/rotate`).
@@ -233,23 +228,16 @@ Every `/v1/chat/completions` response includes:
 </details>
 
 ```bash
-# Run backend tests and linter
-docker compose exec -T backend pytest
-docker compose exec -T backend ruff check .
-
-# Type-check and build frontend
-cd frontend && npm run build
+docker compose exec -T backend pytest           # Backend tests (120)
+docker compose exec -T backend ruff check .     # Backend lint
+cd frontend && npm run build                    # Frontend type-check & build
 ```
 
-### Repository Layout
-
 ```text
-backend/        FastAPI gateway, pipeline (guard, redactor, embedder, cache,
-                compressor, router, upstream, telemetry), SQLAlchemy models,
-                ONNX trainer (ml/), benchmark runner (benchmarks/), pytest suite
-frontend/       React 18 + TypeScript + Vite + Tailwind observability console
+backend/             FastAPI gateway, pipeline, SQLAlchemy models, ONNX trainer (ml/), benchmarks/, tests/
+frontend/            React 18 + TypeScript + Vite + Tailwind observability console
 docker-compose.yml   Local stack (backend, postgres:16-alpine, redis:7-alpine)
-render.yaml     Render Docker Blueprint for single-worker deployment
+render.yaml          Render Docker Blueprint (single-worker deployment)
 ```
 
 ---
