@@ -143,7 +143,7 @@ export function OverviewPage({
   const palette = useMemo(
     () => ({
       grid: isDark ? "#27272a" : "#e4e4e7",
-      axis: "#71717a",
+      axis: isDark ? "#a1a1aa" : "#71717a",
       linePrimary: isDark ? "#fafafa" : "#09090b",
       positive: isDark ? "#10b981" : "#059669",
       tooltipBg: isDark ? "#111113" : "#ffffff",
@@ -217,12 +217,12 @@ export function OverviewPage({
   return (
     <div className="flex flex-col">
       {/* Console Header */}
-      <header className="mb-5 flex flex-wrap items-center justify-between gap-4 border-b border-zinc-200 px-5 pb-4 pt-5 dark:border-white/[0.08] lg:px-7">
+      <header className="mb-3 flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 px-4 pb-3 pt-3.5 dark:border-white/[0.08] sm:mb-5 sm:gap-4 sm:px-5 sm:pb-4 sm:pt-5 lg:px-7">
         <div>
           <h1 className="text-lg font-medium tracking-[-0.02em] text-zinc-900 dark:text-zinc-100">
             Overview
           </h1>
-          <p className="mt-0.5 text-xs text-zinc-500">
+          <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
             Spend, latency, and cache hit rate.
           </p>
         </div>
@@ -285,30 +285,33 @@ export function OverviewPage({
             transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
             className="overflow-hidden border-y border-hairline bg-subtle/60"
           >
-            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-2.5 lg:px-7">
-              <p className="text-xs leading-relaxed text-ink-muted">
+            <div className="flex items-center justify-between gap-2 px-4 py-2 sm:flex-wrap sm:gap-3 sm:px-5 sm:py-2.5 lg:px-7">
+              <p className="min-w-0 truncate text-xs leading-relaxed text-ink-muted sm:whitespace-normal">
                 <strong className="font-semibold text-ink">OpenAI-compatible LLM proxy</strong>
-                {" · "}
-                Cuts API spend via{" "}
-                <span className="font-mono text-[11px] text-ink">
-                  PII Redaction → L1/L2 Semantic Cache → Token Compression → ONNX Fast/Frontier
-                  Routing
+                <span className="hidden sm:inline">
+                  {" · "}
+                  Cuts API spend via{" "}
+                  <span className="font-mono text-[11px] text-ink">
+                    PII Redaction → L1/L2 Semantic Cache → Token Compression → ONNX Fast/Frontier
+                    Routing
+                  </span>
                 </span>
               </p>
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
                 <motion.button
                   type="button"
                   whileTap={{ scale: 0.97 }}
                   onClick={onOpenPlayground}
-                  className="btn-primary py-1 text-xs"
+                  className="btn-primary whitespace-nowrap py-1 text-[11px] sm:text-xs"
                 >
-                  Open Playground
+                  <span className="sm:hidden">Playground</span>
+                  <span className="hidden sm:inline">Open Playground</span>
                   <ArrowRight className="h-3 w-3" />
                 </motion.button>
                 <button
                   type="button"
                   onClick={onOpenGuide}
-                  className="btn-secondary py-1 text-xs"
+                  className="btn-secondary hidden py-1 text-xs sm:inline-flex"
                 >
                   <HelpCircle className="h-3 w-3" />
                   How it works
@@ -363,40 +366,51 @@ export function OverviewPage({
         </div>
       )}
 
-      {/* Continuous 4-column hairline KPI strip with stagger entrance */}
+      {/* Continuous 4-column hairline KPI strip (2x2 on mobile) */}
       <motion.section
         aria-label="Key metrics"
         data-tour="overview-kpis"
         variants={staggerRow}
         initial="hidden"
         animate="visible"
-        className={`grid grid-cols-1 divide-y divide-hairline border-b border-hairline bg-surface sm:grid-cols-2 sm:divide-x sm:divide-y-0 xl:grid-cols-4 ${
+        className={`grid grid-cols-2 border-b border-hairline bg-surface lg:grid-cols-4 ${
           bannerOpen ? "" : "border-t"
         }`}
       >
-        <motion.div variants={staggerItem} className="px-5 py-4 lg:px-6">
-          <div className="flex items-center justify-between text-[11px] text-ink-muted">
-            <span>{status?.sandbox_mode ? "Cost Reduction (Simulated)" : "Cost Reduction"}</span>
-            <span className="font-mono text-[10px] text-ink-faint">{days}d</span>
+        <motion.div
+          variants={staggerItem}
+          className="border-r border-hairline px-3.5 py-3 sm:px-5 sm:py-4 lg:px-6"
+        >
+          <div className="flex items-center justify-between gap-1.5 text-[10.5px] text-ink-muted sm:text-[11px]">
+            <span className="truncate">
+              {status?.sandbox_mode ? (
+                <>
+                  Cost Reduction<span className="hidden sm:inline"> (Simulated)</span>
+                </>
+              ) : (
+                "Cost Reduction"
+              )}
+            </span>
+            <span className="shrink-0 font-mono text-[10px] text-ink-faint">{days}d</span>
           </div>
           {loading && !overview ? (
             <>
-              <div className="mt-2 h-7 w-24 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
-              <div className="mt-2.5 flex items-center justify-between gap-2">
-                <div className="h-3.5 w-20 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
-                <div className="h-3.5 w-16 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+              <div className="mt-1.5 h-6 w-20 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05] sm:mt-2 sm:h-7 sm:w-24" />
+              <div className="mt-2 flex items-center justify-between gap-2 sm:mt-2.5">
+                <div className="h-3 w-16 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05] sm:h-3.5 sm:w-20" />
+                <div className="hidden h-3.5 w-16 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05] sm:block" />
               </div>
             </>
           ) : (
             <>
               <div
-                className={`metric-num mt-1.5 text-2xl font-semibold ${
+                className={`metric-num mt-1 text-lg font-semibold sm:mt-1.5 sm:text-2xl ${
                   hasCostReduction ? "text-positive" : "text-ink"
                 }`}
               >
                 {overview ? formatPct(overview.cost_reduction_pct) : "—"}
               </div>
-              <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-ink-faint">
+              <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px] tabular-nums text-ink-faint sm:mt-1.5 sm:text-[11px]">
                 <span className={hasCostSaved ? "text-positive" : "text-ink-faint"}>
                   {overview ? `${formatUsd(overview.cost_saved_usd)} saved` : "—"}
                 </span>
@@ -408,26 +422,26 @@ export function OverviewPage({
 
         <motion.div
           variants={staggerItem}
-          className="border-t border-hairline px-5 py-4 sm:border-t-0 lg:px-6"
+          className="px-3.5 py-3 sm:px-5 sm:py-4 lg:border-r lg:border-hairline lg:px-6"
         >
-          <div className="flex items-center justify-between text-[11px] text-ink-muted">
-            <span>Cache Hit Rate</span>
-            <span className="font-mono text-[10px] text-ink-faint">L1 + L2</span>
+          <div className="flex items-center justify-between gap-1.5 text-[10.5px] text-ink-muted sm:text-[11px]">
+            <span className="truncate">Cache Hit Rate</span>
+            <span className="shrink-0 font-mono text-[10px] text-ink-faint">L1+L2</span>
           </div>
           {loading && !overview ? (
             <>
-              <div className="mt-2 h-7 w-20 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
-              <div className="mt-2.5 flex items-center justify-between gap-2">
-                <div className="h-3.5 w-12 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
-                <div className="h-3.5 w-12 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+              <div className="mt-1.5 h-6 w-16 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05] sm:mt-2 sm:h-7 sm:w-20" />
+              <div className="mt-2 flex items-center justify-between gap-2 sm:mt-2.5">
+                <div className="h-3 w-10 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05] sm:h-3.5 sm:w-12" />
+                <div className="h-3 w-10 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05] sm:h-3.5 sm:w-12" />
               </div>
             </>
           ) : (
             <>
-              <div className="metric-num mt-1.5 text-2xl font-semibold text-ink">
+              <div className="metric-num mt-1 text-lg font-semibold text-ink sm:mt-1.5 sm:text-2xl">
                 {overview ? formatPct(overview.cache_hit_rate * 100) : "—"}
               </div>
-              <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-ink-faint">
+              <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px] tabular-nums text-ink-faint sm:mt-1.5 sm:text-[11px]">
                 <span className={hasCacheL1 ? "text-positive" : "text-ink-faint"}>
                   L1 {overview ? formatNumber(overview.cache_hits_l1) : "—"}
                 </span>
@@ -439,26 +453,28 @@ export function OverviewPage({
 
         <motion.div
           variants={staggerItem}
-          className="border-t border-hairline px-5 py-4 xl:border-t-0 lg:px-6"
+          className="border-r border-t border-hairline px-3.5 py-3 sm:px-5 sm:py-4 lg:border-t-0 lg:px-6"
         >
-          <div className="flex items-center justify-between text-[11px] text-ink-muted">
-            <span>Tokens Saved</span>
-            <span className="font-mono text-[10px] text-ink-faint">compress + cache</span>
+          <div className="flex items-center justify-between gap-1.5 text-[10.5px] text-ink-muted sm:text-[11px]">
+            <span className="truncate">Tokens Saved</span>
+            <span className="hidden shrink-0 font-mono text-[10px] text-ink-faint sm:inline">
+              compress + cache
+            </span>
           </div>
           {loading && !overview ? (
             <>
-              <div className="mt-2 h-7 w-24 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
-              <div className="mt-2.5 flex items-center justify-between gap-2">
-                <div className="h-3.5 w-20 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
-                <div className="h-3.5 w-16 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+              <div className="mt-1.5 h-6 w-20 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05] sm:mt-2 sm:h-7 sm:w-24" />
+              <div className="mt-2 flex items-center justify-between gap-2 sm:mt-2.5">
+                <div className="h-3 w-16 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05] sm:h-3.5 sm:w-20" />
+                <div className="hidden h-3.5 w-16 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05] sm:block" />
               </div>
             </>
           ) : (
             <>
-              <div className="metric-num mt-1.5 text-2xl font-semibold text-ink">
+              <div className="metric-num mt-1 text-lg font-semibold text-ink sm:mt-1.5 sm:text-2xl">
                 {overview ? formatNumber(overview.tokens_saved) : "—"}
               </div>
-              <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-ink-faint">
+              <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px] tabular-nums text-ink-faint sm:mt-1.5 sm:text-[11px]">
                 <span className={hasTokenReduction ? "text-positive" : "text-ink-faint"}>
                   {overview ? `${formatPct(overview.token_reduction_pct)} reduced` : "—"}
                 </span>
@@ -470,26 +486,26 @@ export function OverviewPage({
 
         <motion.div
           variants={staggerItem}
-          className="border-t border-hairline px-5 py-4 xl:border-t-0 lg:px-6"
+          className="border-t border-hairline px-3.5 py-3 sm:px-5 sm:py-4 lg:border-t-0 lg:px-6"
         >
-          <div className="flex items-center justify-between text-[11px] text-ink-muted">
-            <span>Gateway Overhead</span>
-            <span className="font-mono text-[10px] text-ink-faint">avg</span>
+          <div className="flex items-center justify-between gap-1.5 text-[10.5px] text-ink-muted sm:text-[11px]">
+            <span className="truncate">Gateway Overhead</span>
+            <span className="shrink-0 font-mono text-[10px] text-ink-faint">avg</span>
           </div>
           {loading && !overview ? (
             <>
-              <div className="mt-2 h-7 w-20 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
-              <div className="mt-2.5 flex items-center justify-between gap-2">
-                <div className="h-3.5 w-16 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
-                <div className="h-3.5 w-16 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05]" />
+              <div className="mt-1.5 h-6 w-16 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05] sm:mt-2 sm:h-7 sm:w-20" />
+              <div className="mt-2 flex items-center justify-between gap-2 sm:mt-2.5">
+                <div className="h-3 w-12 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05] sm:h-3.5 sm:w-16" />
+                <div className="h-3 w-12 animate-pulse rounded-md bg-zinc-200/70 dark:bg-white/[0.05] sm:h-3.5 sm:w-16" />
               </div>
             </>
           ) : (
             <>
-              <div className="metric-num mt-1.5 text-2xl font-semibold text-ink">
+              <div className="metric-num mt-1 text-lg font-semibold text-ink sm:mt-1.5 sm:text-2xl">
                 {overview ? formatMs(overview.avg_overhead_ms) : "—"}
               </div>
-              <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-ink-faint">
+              <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px] tabular-nums text-ink-faint sm:mt-1.5 sm:text-[11px]">
                 <span>P95 {overview ? formatMs(overview.p95_overhead_ms) : "—"}</span>
                 <span>TTFT {overview ? formatMs(overview.avg_ttft_ms) : "—"}</span>
               </div>
@@ -506,7 +522,7 @@ export function OverviewPage({
         animate="visible"
         className="grid grid-cols-1 divide-y divide-hairline border-b border-hairline lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)] lg:divide-x lg:divide-y-0"
       >
-        <motion.div variants={staggerItem} className="min-w-0 px-5 py-5 lg:px-7">
+        <motion.div variants={staggerItem} className="min-w-0 px-4 py-4 sm:px-5 sm:py-5 lg:px-7">
           <div className="mb-4 flex items-center justify-between gap-2">
             <div>
               <h2 className="text-[13px] font-semibold text-ink">Traffic &amp; Cache Hits</h2>
@@ -614,7 +630,7 @@ export function OverviewPage({
           </div>
         </motion.div>
 
-        <motion.div variants={staggerItem} className="min-w-0 px-5 py-5 lg:px-7">
+        <motion.div variants={staggerItem} className="min-w-0 px-4 py-4 sm:px-5 sm:py-5 lg:px-7">
           <div className="mb-4 flex items-center justify-between gap-2">
             <div>
               <h2 className="text-[13px] font-semibold text-ink">Daily Cost Saved</h2>
