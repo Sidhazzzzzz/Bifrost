@@ -227,6 +227,34 @@ function extractErrorDetail(data: unknown, fallback: string): string {
   return fallback;
 }
 
+export type GatewayState = "checking" | "online" | "waking" | "offline";
+
+export class ApiError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+export function isNetworkOrColdStartError(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    return err.status === 502 || err.status === 503 || err.status === 504;
+  }
+  if (!(err instanceof Error)) return false;
+  if (err.name === "AbortError" || err.name === "TimeoutError") return true;
+  if (err instanceof TypeError) return true;
+  const msg = err.message.toLowerCase();
+  return (
+    msg.includes("failed to fetch") ||
+    msg.includes("networkerror") ||
+    msg.includes("load failed") ||
+    msg.includes("timed out") ||
+    msg.includes("timeout")
+  );
+}
+
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE_URL}${path}`, {
     ...init,
@@ -244,7 +272,7 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // Keep status text fallback when response body is not JSON.
     }
-    throw new Error(detail);
+    throw new ApiError(detail, res.status);
   }
   return (await res.json()) as T;
 }
@@ -317,8 +345,8 @@ export function createWorkspace(name: string): Promise<CreateWorkspaceResponse> 
   });
 }
 
-export function getSystemStatus(): Promise<SystemStatus> {
-  return fetchJson("/api/system/status");
+export function getSystemStatus(signal?: AbortSignal): Promise<SystemStatus> {
+  return fetchJson("/api/system/status", signal ? { signal } : undefined);
 }
 
 export type ChatRole = "system" | "user" | "assistant";
@@ -346,15 +374,6 @@ export interface ChatCompletionCallbacks {
   onChunk: (textDelta: string) => void;
   onDone: () => void;
   signal?: AbortSignal;
-}
-
-export class ApiError extends Error {
-  readonly status: number;
-  constructor(message: string, status: number) {
-    super(message);
-    this.name = "ApiError";
-    this.status = status;
-  }
 }
 
 export async function runChatCompletion(

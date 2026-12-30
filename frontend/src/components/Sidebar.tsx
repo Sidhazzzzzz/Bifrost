@@ -4,8 +4,10 @@ import {
   HelpCircle,
   KeyRound,
   LayoutDashboard,
+  Loader2,
   Lock,
   Plus,
+  RefreshCw,
   Search,
   Terminal,
   TerminalSquare,
@@ -13,7 +15,7 @@ import {
 } from "lucide-react";
 import { motion } from "motion/react";
 import { formatShortcut, isTouchDevice } from "../lib/platform";
-import type { SystemStatus } from "../lib/api";
+import type { GatewayState, SystemStatus } from "../lib/api";
 import { useWorkspace } from "../lib/workspace";
 import { ThemeToggle } from "./ThemeToggle";
 
@@ -23,7 +25,9 @@ interface SidebarProps {
   activeTab: NavTab | null;
   onSelect: (tab: NavTab) => void;
   status: SystemStatus | null;
+  gatewayState: GatewayState;
   statusError: string | null;
+  onRetryGateway: () => void;
   onOpenConnect: () => void;
   onOpenGuide: () => void;
   onOpenWorkspace: () => void;
@@ -50,7 +54,9 @@ function SidebarContent({
   activeTab,
   onSelect,
   status,
+  gatewayState,
   statusError,
+  onRetryGateway,
   onOpenConnect,
   onOpenGuide,
   onOpenWorkspace,
@@ -239,7 +245,12 @@ function SidebarContent({
             <span className="font-mono text-[10px] font-medium uppercase tracking-wider text-ink-faint">
               Gateway
             </span>
-            {statusError ? (
+            {gatewayState === "waking" ? (
+              <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                WAKING
+              </span>
+            ) : gatewayState === "offline" ? (
               <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-medium text-rose-600 dark:text-rose-400">
                 <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
                 OFFLINE
@@ -271,10 +282,24 @@ function SidebarContent({
             )}
           </div>
 
-          {statusError ? (
-            <p className="font-mono text-[10px] leading-snug text-rose-600 dark:text-rose-400">
-              {statusError}
+          {gatewayState === "waking" ? (
+            <p className="font-mono text-[10px] leading-snug text-amber-700 dark:text-amber-300/90">
+              Waking up gateway (~50s)…
             </p>
+          ) : gatewayState === "offline" ? (
+            <div className="space-y-1.5">
+              <p className="font-mono text-[10px] leading-snug text-rose-600 dark:text-rose-400">
+                {statusError ?? "Gateway unreachable."}
+              </p>
+              <button
+                type="button"
+                onClick={onRetryGateway}
+                className="inline-flex items-center gap-1 font-mono text-[10px] font-medium text-ink transition-colors hover:text-ink-muted focus:outline-none focus-visible:underline"
+              >
+                <RefreshCw className="h-2.5 w-2.5" />
+                Retry now
+              </button>
+            </div>
           ) : status ? (
             <dl className="grid grid-cols-2 gap-x-2 gap-y-1.5 font-mono text-[10px]">
               <div>

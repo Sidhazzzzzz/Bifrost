@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowRight, HelpCircle, RefreshCw, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowRight, HelpCircle, Loader2, RefreshCw, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Bar,
@@ -15,6 +15,8 @@ import {
 import {
   getOverview,
   getTimeseries,
+  isNetworkOrColdStartError,
+  type GatewayState,
   type OverviewMetrics,
   type SystemStatus,
   type TimeseriesResponse,
@@ -34,6 +36,11 @@ import { Badge } from "../components/Badge";
 
 interface OverviewPageProps {
   status: SystemStatus | null;
+  gatewayState: GatewayState;
+  statusError: string | null;
+  gatewayOnlineTick: number;
+  onGatewayUnreachable: () => void;
+  onRetryGateway: () => void;
   onOpenPlayground: () => void;
   onOpenGuide: () => void;
 }
@@ -57,7 +64,16 @@ const staggerItem = {
   },
 };
 
-export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: OverviewPageProps) {
+export function OverviewPage({
+  status,
+  gatewayState,
+  statusError,
+  gatewayOnlineTick,
+  onGatewayUnreachable,
+  onRetryGateway,
+  onOpenPlayground,
+  onOpenGuide,
+}: OverviewPageProps) {
   const { theme } = useTheme();
   const { toast } = useToast();
   const [days, setDays] = useState<number>(7);
@@ -65,6 +81,7 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
   const [timeseries, setTimeseries] = useState<TimeseriesResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [isColdStartError, setIsColdStartError] = useState<boolean>(false);
   const [bannerOpen, setBannerOpen] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem("bifrost_banner_collapsed") !== "1";
@@ -72,6 +89,7 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
       return true;
     }
   });
+  const lastOnlineTickRef = useRef<number>(gatewayOnlineTick);
 
   const dismissBanner = () => {
     setBannerOpen(false);
@@ -86,6 +104,7 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
     async (notify = false) => {
       setLoading(true);
       setError(null);
+      setIsColdStartError(false);
       try {
         const [ov, ts] = await Promise.all([getOverview(days), getTimeseries(days)]);
         setOverview(ov);
@@ -93,18 +112,32 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
         if (notify) toast("Telemetry refreshed", "success");
       } catch (err) {
         const message = err instanceof Error ? err.message : "Failed to load metrics";
+        const coldStart = isNetworkOrColdStartError(err);
         setError(message);
-        if (notify) toast(message, "error");
+        setIsColdStartError(coldStart);
+        if (coldStart) {
+          onGatewayUnreachable();
+        } else if (notify) {
+          toast(message, "error");
+        }
       } finally {
         setLoading(false);
       }
     },
-    [days, toast]
+    [days, onGatewayUnreachable, toast]
   );
 
   useEffect(() => {
     void load(false);
   }, [load]);
+
+  // Automatically re-fetch telemetry once the gateway finishes waking up.
+  useEffect(() => {
+    if (gatewayOnlineTick > lastOnlineTickRef.current) {
+      lastOnlineTickRef.current = gatewayOnlineTick;
+      void load(false);
+    }
+  }, [gatewayOnlineTick, load]);
 
   const isDark = theme === "dark";
   const palette = useMemo(
@@ -155,6 +188,31 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
   );
 
   const meta = status?.router_meta ?? null;
+  const showWakingBanner =
+    gatewayState === "waking" || (isColdStartError && gatewayState === "checking");
+  const showOfflineBanner =
+    !showWakingBanner &&
+    (gatewayState === "offline" || Boolean(error && !isColdStartError));
+  const offlineMessage =
+    gatewayState === "offline"
+      ? statusError || (isColdStartError ? "Gateway did not respond after 75s." : error)
+      : error;
+  const hasCostReduction = (overview?.cost_reduction_pct ?? 0) > 0;
+  const hasCostSaved = (overview?.cost_saved_usd ?? 0) > 0;
+  const hasCacheL1 = (overview?.cache_hits_l1 ?? 0) > 0;
+  const hasTokenReduction = (overview?.token_reduction_pct ?? 0) > 0;
+  const isEmptyTraffic =
+    chartData.length === 0 || (overview !== null && overview.total_requests === 0);
+  const showChartSkeleton =
+    (loading && chartData.length === 0) || (showWakingBanner && !overview);
+
+  const handleRetryNow = () => {
+    if (gatewayState === "offline" || isColdStartError) {
+      onRetryGateway();
+    } else {
+      void load(true);
+    }
+  };
 
   return (
     <div className="flex flex-col">
@@ -269,9 +327,39 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
         )}
       </AnimatePresence>
 
-      {error && (
-        <div className="border-b border-rose-500/30 bg-rose-500/10 px-5 py-2.5 font-mono text-xs text-rose-600 dark:text-rose-400 lg:px-7">
-          Telemetry fetch failed: {error}
+      {showWakingBanner && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/[0.08] px-5 py-2.5 font-mono text-xs text-amber-700 dark:text-amber-300 lg:px-7"
+        >
+          <span className="inline-flex items-center gap-2">
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+            <span>Waking up gateway (~50s)…</span>
+          </span>
+          <span className="text-[11px] text-amber-700/80 dark:text-amber-300/75">
+            Free-tier backend spins down when idle; retrying automatically.
+          </span>
+        </div>
+      )}
+
+      {showOfflineBanner && offlineMessage && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 border-b border-rose-500/30 bg-rose-500/10 px-5 py-2.5 font-mono text-xs text-rose-600 dark:text-rose-400 lg:px-7"
+        >
+          <span>
+            {gatewayState === "offline" ? "Gateway offline: " : "Telemetry fetch failed: "}
+            {offlineMessage}
+          </span>
+          <button
+            type="button"
+            onClick={handleRetryNow}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-rose-500/40 bg-canvas px-2.5 py-1 font-mono text-[11px] font-medium text-rose-600 transition-colors hover:bg-rose-500/10 focus:outline-none focus-visible:ring-1 focus-visible:ring-rose-500 dark:text-rose-300"
+          >
+            <RefreshCw className="h-3 w-3" />
+            Retry now
+          </button>
         </div>
       )}
 
@@ -301,11 +389,15 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
             </>
           ) : (
             <>
-              <div className="metric-num mt-1.5 text-2xl font-semibold text-positive">
+              <div
+                className={`metric-num mt-1.5 text-2xl font-semibold ${
+                  hasCostReduction ? "text-positive" : "text-ink"
+                }`}
+              >
                 {overview ? formatPct(overview.cost_reduction_pct) : "—"}
               </div>
               <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-ink-faint">
-                <span className="text-positive">
+                <span className={hasCostSaved ? "text-positive" : "text-ink-faint"}>
                   {overview ? `${formatUsd(overview.cost_saved_usd)} saved` : "—"}
                 </span>
                 <span>{overview ? `${formatUsd(overview.cost_actual_usd)} spend` : "—"}</span>
@@ -336,7 +428,7 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
                 {overview ? formatPct(overview.cache_hit_rate * 100) : "—"}
               </div>
               <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-ink-faint">
-                <span className="text-positive">
+                <span className={hasCacheL1 ? "text-positive" : "text-ink-faint"}>
                   L1 {overview ? formatNumber(overview.cache_hits_l1) : "—"}
                 </span>
                 <span>L2 {overview ? formatNumber(overview.cache_hits_l2) : "—"}</span>
@@ -367,7 +459,7 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
                 {overview ? formatNumber(overview.tokens_saved) : "—"}
               </div>
               <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-ink-faint">
-                <span className="text-positive">
+                <span className={hasTokenReduction ? "text-positive" : "text-ink-faint"}>
                   {overview ? `${formatPct(overview.token_reduction_pct)} reduced` : "—"}
                 </span>
                 <span>{overview ? `${formatNumber(overview.tokens_orig)} orig` : "—"}</span>
@@ -436,7 +528,7 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
           </div>
 
           <div className="h-60 w-full">
-            {loading && chartData.length === 0 ? (
+            {showChartSkeleton ? (
               <div
                 aria-hidden="true"
                 className="flex h-full flex-col justify-end gap-3 border border-hairline/60 bg-surface/40 p-4"
@@ -459,9 +551,19 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
                   ))}
                 </div>
               </div>
-            ) : chartData.length === 0 ? (
-              <div className="flex h-full items-center justify-center border border-dashed border-hairline font-mono text-xs text-ink-faint">
-                No traffic recorded in this window.
+            ) : isEmptyTraffic ? (
+              <div className="flex h-full flex-col items-center justify-center gap-3 border border-dashed border-hairline px-4 text-center">
+                <p className="font-mono text-xs text-ink-faint">
+                  No traffic recorded in this window.
+                </p>
+                <motion.button
+                  type="button"
+                  whileTap={{ scale: 0.97 }}
+                  onClick={onOpenPlayground}
+                  className="btn-primary text-xs"
+                >
+                  Send a test prompt in Playground →
+                </motion.button>
               </div>
             ) : (
               <ResponsiveContainer width="100%" height="100%">
@@ -518,13 +620,17 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
               <h2 className="text-[13px] font-semibold text-ink">Daily Cost Saved</h2>
               <p className="font-mono text-[11px] text-ink-faint">USD vs baseline</p>
             </div>
-            <span className="font-mono text-[11px] font-medium text-positive">
+            <span
+              className={`font-mono text-[11px] font-medium ${
+                maxSavedUsd > 0 ? "text-positive" : "text-ink-faint"
+              }`}
+            >
               {formatUsd(maxSavedUsd)} peak
             </span>
           </div>
 
           <div className="h-60 w-full">
-            {loading && chartData.length === 0 ? (
+            {showChartSkeleton ? (
               <div
                 aria-hidden="true"
                 className="flex h-full flex-col justify-between border border-hairline/60 bg-surface/40 p-4"
@@ -545,9 +651,17 @@ export function OverviewPage({ status, onOpenPlayground, onOpenGuide }: Overview
                   ))}
                 </div>
               </div>
-            ) : chartData.length === 0 ? (
-              <div className="flex h-full items-center justify-center border border-dashed border-hairline font-mono text-xs text-ink-faint">
-                No savings recorded yet.
+            ) : isEmptyTraffic ? (
+              <div className="flex h-full flex-col items-center justify-center gap-3 border border-dashed border-hairline px-4 text-center">
+                <p className="font-mono text-xs text-ink-faint">No savings recorded yet.</p>
+                <motion.button
+                  type="button"
+                  whileTap={{ scale: 0.97 }}
+                  onClick={onOpenPlayground}
+                  className="btn-primary text-xs"
+                >
+                  Send a test prompt in Playground →
+                </motion.button>
               </div>
             ) : (
               <ResponsiveContainer width="100%" height="100%">

@@ -1,6 +1,12 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
-import { Menu } from "lucide-react";
-import { getSystemStatus, type BifrostProfile, type SystemStatus } from "./lib/api";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { Loader2, Menu } from "lucide-react";
+import {
+  getSystemStatus,
+  isNetworkOrColdStartError,
+  type BifrostProfile,
+  type GatewayState,
+  type SystemStatus,
+} from "./lib/api";
 import { useWorkspace } from "./lib/workspace";
 import { MobileDrawer, Sidebar, type NavTab } from "./components/Sidebar";
 import { ThemeToggle } from "./components/ThemeToggle";
@@ -85,6 +91,12 @@ function PageFallback() {
   );
 }
 
+const STATUS_POLL_MS = 15_000;
+const PROBE_TIMEOUT_MS = 10_000;
+const WAKE_MAX_MS = 75_000;
+const WAKE_BASE_DELAY_MS = 4_000;
+const WAKE_MAX_DELAY_MS = 6_000;
+
 export function App() {
   const { workspace } = useWorkspace();
   const [route, setRoute] = useState<RouteState>(parseHash);
@@ -94,30 +106,129 @@ export function App() {
   const [commandOpen, setCommandOpen] = useState<boolean>(false);
   const [guideOpen, setGuideOpen] = useState<boolean>(false);
   const [status, setStatus] = useState<SystemStatus | null>(null);
+  const [gatewayState, setGatewayState] = useState<GatewayState>("checking");
   const [statusError, setStatusError] = useState<string | null>(null);
+  const [gatewayOnlineTick, setGatewayOnlineTick] = useState<number>(0);
 
   // Shared Playground controls so ConnectModal always reflects active selection
   const [model, setModel] = useState<string>("gpt-4o");
   const [profile, setProfile] = useState<BifrostProfile>("balanced");
   const [resetSignal, setResetSignal] = useState<number>(0);
 
-  const pollStatus = useCallback(async () => {
-    try {
-      const s = await getSystemStatus();
-      setStatus(s);
-      setStatusError(null);
-    } catch (err) {
-      setStatusError(err instanceof Error ? err.message : "Unreachable");
+  const mountedRef = useRef<boolean>(false);
+  const timerRef = useRef<number | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const wakeStartRef = useRef<number | null>(null);
+  const wakeAttemptRef = useRef<number>(0);
+  const gatewayStateRef = useRef<GatewayState>("checking");
+
+  const clearScheduledProbe = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
     }
   }, []);
 
+  const runProbe = useCallback(async () => {
+    clearScheduledProbe();
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const timeoutId = window.setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+
+    try {
+      const s = await getSystemStatus(controller.signal);
+      window.clearTimeout(timeoutId);
+      if (!mountedRef.current || abortRef.current !== controller) return;
+
+      const wasRecovering =
+        gatewayStateRef.current === "waking" || gatewayStateRef.current === "offline";
+      wakeStartRef.current = null;
+      wakeAttemptRef.current = 0;
+      gatewayStateRef.current = "online";
+      setStatus(s);
+      setStatusError(null);
+      setGatewayState("online");
+      if (wasRecovering) {
+        setGatewayOnlineTick((n) => n + 1);
+      }
+
+      timerRef.current = window.setTimeout(() => {
+        void runProbe();
+      }, STATUS_POLL_MS);
+    } catch (err) {
+      window.clearTimeout(timeoutId);
+      if (!mountedRef.current || abortRef.current !== controller) return;
+
+      if (!isNetworkOrColdStartError(err)) {
+        wakeStartRef.current = null;
+        wakeAttemptRef.current = 0;
+        gatewayStateRef.current = "offline";
+        setGatewayState("offline");
+        setStatusError(err instanceof Error ? err.message : "Gateway error");
+        return;
+      }
+
+      if (wakeStartRef.current === null) {
+        wakeStartRef.current = Date.now();
+        wakeAttemptRef.current = 0;
+      }
+      const elapsed = Date.now() - wakeStartRef.current;
+
+      if (elapsed >= WAKE_MAX_MS) {
+        gatewayStateRef.current = "offline";
+        setGatewayState("offline");
+        setStatusError("Gateway did not respond after 75s.");
+        return;
+      }
+
+      gatewayStateRef.current = "waking";
+      setGatewayState("waking");
+      setStatusError(null);
+
+      const rawDelay = Math.min(
+        WAKE_MAX_DELAY_MS,
+        Math.round(WAKE_BASE_DELAY_MS * Math.pow(1.25, wakeAttemptRef.current))
+      );
+      const delay = Math.max(1_000, Math.min(rawDelay, WAKE_MAX_MS - elapsed));
+      wakeAttemptRef.current += 1;
+      timerRef.current = window.setTimeout(() => {
+        void runProbe();
+      }, delay);
+    }
+  }, [clearScheduledProbe]);
+
+  const handleGatewayUnreachable = useCallback(() => {
+    if (gatewayStateRef.current === "offline" || gatewayStateRef.current === "waking") return;
+    const wasOnline = gatewayStateRef.current === "online";
+    wakeStartRef.current = Date.now();
+    wakeAttemptRef.current = 0;
+    gatewayStateRef.current = "waking";
+    setGatewayState("waking");
+    setStatusError(null);
+    if (wasOnline) {
+      void runProbe();
+    }
+  }, [runProbe]);
+
+  const handleRetryGateway = useCallback(() => {
+    wakeStartRef.current = Date.now();
+    wakeAttemptRef.current = 0;
+    gatewayStateRef.current = "waking";
+    setGatewayState("waking");
+    setStatusError(null);
+    void runProbe();
+  }, [runProbe]);
+
   useEffect(() => {
-    void pollStatus();
-    const id = window.setInterval(() => {
-      void pollStatus();
-    }, 15_000);
-    return () => window.clearInterval(id);
-  }, [pollStatus, workspace.tenantId]);
+    mountedRef.current = true;
+    void runProbe();
+    return () => {
+      mountedRef.current = false;
+      clearScheduledProbe();
+      abortRef.current?.abort();
+    };
+  }, [runProbe, clearScheduledProbe, workspace.tenantId]);
 
   useEffect(() => {
     const onRouteChange = () => setRoute(parseHash());
@@ -184,7 +295,9 @@ export function App() {
         activeTab={route.tab}
         onSelect={handleSelect}
         status={status}
+        gatewayState={gatewayState}
         statusError={statusError}
+        onRetryGateway={handleRetryGateway}
         onOpenConnect={() => setConnectOpen(true)}
         onOpenGuide={openTabGuide}
         onOpenWorkspace={() => setWorkspaceOpen(true)}
@@ -196,7 +309,9 @@ export function App() {
         activeTab={route.tab}
         onSelect={handleSelect}
         status={status}
+        gatewayState={gatewayState}
         statusError={statusError}
+        onRetryGateway={handleRetryGateway}
         onOpenConnect={() => setConnectOpen(true)}
         onOpenGuide={openTabGuide}
         onOpenWorkspace={() => setWorkspaceOpen(true)}
@@ -229,28 +344,41 @@ export function App() {
             </button>
           </div>
           <div className="flex items-center gap-2">
-            {status && route.tab !== "playground" && (
-              <span
-                className={`inline-flex items-center gap-1 font-mono text-[10px] font-medium ${
-                  status.sandbox_mode
-                    ? "text-emerald-600 dark:text-emerald-400"
-                    : "text-amber-600 dark:text-amber-400"
-                }`}
-              >
-                <span className="relative flex h-1.5 w-1.5">
-                  <span
-                    className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-60 ${
-                      status.sandbox_mode ? "bg-emerald-500" : "bg-amber-500"
-                    }`}
-                  />
-                  <span
-                    className={`relative inline-flex h-1.5 w-1.5 rounded-full ${
-                      status.sandbox_mode ? "bg-emerald-500" : "bg-amber-500"
-                    }`}
-                  />
-                </span>
-                {status.sandbox_mode ? "SANDBOX" : "LIVE"}
+            {route.tab !== "playground" && gatewayState === "waking" ? (
+              <span className="inline-flex items-center gap-1 font-mono text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                WAKING
               </span>
+            ) : route.tab !== "playground" && gatewayState === "offline" ? (
+              <span className="inline-flex items-center gap-1 font-mono text-[10px] font-medium text-rose-600 dark:text-rose-400">
+                <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
+                OFFLINE
+              </span>
+            ) : (
+              status &&
+              route.tab !== "playground" && (
+                <span
+                  className={`inline-flex items-center gap-1 font-mono text-[10px] font-medium ${
+                    status.sandbox_mode
+                      ? "text-emerald-600 dark:text-emerald-400"
+                      : "text-amber-600 dark:text-amber-400"
+                  }`}
+                >
+                  <span className="relative flex h-1.5 w-1.5">
+                    <span
+                      className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-60 ${
+                        status.sandbox_mode ? "bg-emerald-500" : "bg-amber-500"
+                      }`}
+                    />
+                    <span
+                      className={`relative inline-flex h-1.5 w-1.5 rounded-full ${
+                        status.sandbox_mode ? "bg-emerald-500" : "bg-amber-500"
+                      }`}
+                    />
+                  </span>
+                  {status.sandbox_mode ? "SANDBOX" : "LIVE"}
+                </span>
+              )
             )}
             <ThemeToggle compact />
           </div>
@@ -282,6 +410,11 @@ export function App() {
                   <OverviewPage
                     key={`overview-${workspace.tenantId}`}
                     status={status}
+                    gatewayState={gatewayState}
+                    statusError={statusError}
+                    gatewayOnlineTick={gatewayOnlineTick}
+                    onGatewayUnreachable={handleGatewayUnreachable}
+                    onRetryGateway={handleRetryGateway}
                     onOpenPlayground={() => handleSelect("playground")}
                     onOpenGuide={openTabGuide}
                   />
