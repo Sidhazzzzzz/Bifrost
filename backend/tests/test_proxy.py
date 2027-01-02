@@ -184,7 +184,7 @@ async def test_sandbox_non_streaming_and_telemetry_persistence(proxy_env: tuple)
     assert resp.status_code == 200
     assert EXPECTED_BIFROST_HEADERS.issubset({k.lower() for k in resp.headers.keys()})
     assert resp.headers["X-Bifrost-Mode"] == "sandbox"
-    assert resp.headers["X-Bifrost-Cache"] == "MISS"
+    assert resp.headers["X-Bifrost-Cache"] == "BYPASS"
     assert resp.headers["X-Bifrost-Model-Served"] == "sandbox-frontier"
     assert resp.headers["X-Bifrost-Tokens-Saved"] == "0"
     assert resp.headers["X-Bifrost-Redactions"] == "0"
@@ -205,7 +205,7 @@ async def test_sandbox_non_streaming_and_telemetry_persistence(proxy_env: tuple)
         assert log.tenant_id == SANDBOX_TENANT_ID
         assert log.model_requested == "sandbox-frontier"
         assert log.model_served == "sandbox-frontier"
-        assert log.cache_status == "MISS"
+        assert log.cache_status == "BYPASS"
         assert log.tokens_out == data["usage"]["completion_tokens"]
 
         usage = (await session.execute(select(DailyUsage))).scalar_one()
@@ -533,7 +533,7 @@ async def test_streaming_cache_miss_reports_cost_saved_header(proxy_env: tuple) 
         },
     ) as resp:
         assert resp.status_code == 200
-        assert resp.headers["X-Bifrost-Cache"] == "MISS"
+        assert resp.headers["X-Bifrost-Cache"] == "BYPASS"
         assert resp.headers["X-Bifrost-Model-Served"] == "gpt-4o-mini"
         assert float(resp.headers["X-Bifrost-Cost-Saved-Usd"]) > 0.0
         body = await resp.aread()

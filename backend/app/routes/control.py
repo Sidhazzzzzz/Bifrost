@@ -1,4 +1,5 @@
 import json
+import secrets
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -73,7 +74,23 @@ def _load_router_meta(meta_path: Path = ROUTER_META_PATH) -> dict[str, Any] | No
 async def create_workspace(
     body: CreateWorkspaceRequest,
     request: Request,
+    authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
+    cfg = request.app.state.settings
+    if not cfg.SANDBOX_MODE:
+        admin_key = (getattr(cfg, "ADMIN_API_KEY", "") or "").strip()
+        token = ""
+        if authorization and authorization.strip():
+            parts = authorization.strip().split(" ", 1)
+            if len(parts) == 2 and parts[0].lower() == "bearer":
+                token = parts[1].strip()
+        if not admin_key or not token or not secrets.compare_digest(
+            token.encode("utf-8"), admin_key.encode("utf-8")
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Workspace self-signup is disabled when sandbox mode is off.",
+            )
     client_ip = extract_client_ip(request)
     await check_ip_rate_limit(
         getattr(request.app.state, "redis", None),

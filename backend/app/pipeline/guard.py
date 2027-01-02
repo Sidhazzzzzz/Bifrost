@@ -575,6 +575,9 @@ async def resolve_and_validate_upstream_url(url: str) -> tuple[str, str]:
     if parsed.scheme not in {"http", "https"}:
         raise ValueError(f"Unsupported upstream URL scheme: {parsed.scheme or '<empty>'}")
 
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Upstream URL must not contain embedded credentials")
+
     hostname = parsed.hostname
     if not hostname:
         raise ValueError("Upstream URL must include a valid hostname")

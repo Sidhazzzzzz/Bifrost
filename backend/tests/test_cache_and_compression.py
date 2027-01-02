@@ -193,7 +193,19 @@ async def test_l1_exact_hit_json_and_sse_replay(cache_env: tuple) -> None:
 
 
 async def test_l2_semantic_hit_on_paraphrased_prompt(cache_env: tuple) -> None:
-    _, client, session_factory, _, _, key_a, _ = cache_env
+    app, client, session_factory, fake_redis, _, key_a, _ = cache_env
+    # L2 is disabled by default; opt in explicitly for this semantic-cache test.
+    app.state.cache = SemanticCache(
+        redis_client=fake_redis,
+        embedder=app.state.embedder,
+        thresholds={
+            "eco": 0.90,
+            "balanced": 0.92,
+            "aggressive": 0.90,
+            "quality": 0.95,
+            "default": 0.92,
+        },
+    )
     headers = {"Authorization": f"Bearer {key_a}"}
 
     first = await client.post(

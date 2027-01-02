@@ -525,25 +525,25 @@ async def execute_live_json(
     target_url: str,
     pinned_ip: str | None,
 ) -> tuple[int, dict[str, Any]]:
-    request = _build_live_request(
-        client,
-        payload=payload,
-        api_key=api_key,
-        target_url=target_url,
-        stream=False,
-        pinned_ip=pinned_ip,
-    )
     try:
+        request = _build_live_request(
+            client,
+            payload=payload,
+            api_key=api_key,
+            target_url=target_url,
+            stream=False,
+            pinned_ip=pinned_ip,
+        )
         response = await client.send(request)
-    except asyncio.CancelledError:
-        breaker.release_probe_nowait()
-        raise
     except httpx.TimeoutException as exc:
         await breaker.record_failure()
         raise UpstreamError(504, "Upstream provider timed out") from exc
     except httpx.TransportError as exc:
         await breaker.record_failure()
         raise UpstreamError(502, "Upstream provider connection error") from exc
+    except BaseException:
+        breaker.release_probe_nowait()
+        raise
 
     if response.status_code >= 500:
         await breaker.record_failure()
@@ -627,25 +627,25 @@ async def open_live_stream(
     request_start: float,
 ) -> tuple[int, AsyncIterator[bytes] | dict[str, Any]]:
     """Open a streaming upstream request with zero-buffer SSE pass-through."""
-    request = _build_live_request(
-        client,
-        payload=payload,
-        api_key=api_key,
-        target_url=target_url,
-        stream=True,
-        pinned_ip=pinned_ip,
-    )
     try:
+        request = _build_live_request(
+            client,
+            payload=payload,
+            api_key=api_key,
+            target_url=target_url,
+            stream=True,
+            pinned_ip=pinned_ip,
+        )
         response = await client.send(request, stream=True)
-    except asyncio.CancelledError:
-        breaker.release_probe_nowait()
-        raise
     except httpx.TimeoutException as exc:
         await breaker.record_failure()
         raise UpstreamError(504, "Upstream provider timed out") from exc
     except httpx.TransportError as exc:
         await breaker.record_failure()
         raise UpstreamError(502, "Upstream provider connection error") from exc
+    except BaseException:
+        breaker.release_probe_nowait()
+        raise
 
     if response.status_code >= 500:
         await response.aread()

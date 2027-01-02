@@ -84,8 +84,13 @@ class Settings(BaseSettings):
             items = list(value)
         else:
             return value
-        return [
+        normalized = [
             origin.strip().rstrip("/")
             for origin in items
             if isinstance(origin, str) and origin.strip().rstrip("/")
         ]
+        if "*" in normalized:
+            raise ValueError(
+                "Wildcard '*' is not allowed in CORS_ORIGINS when credentials are enabled"
+            )
+        return normalized

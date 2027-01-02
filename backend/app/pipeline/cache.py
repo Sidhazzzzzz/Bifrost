@@ -22,14 +22,16 @@ MAX_L2_QUERY_CHARS = 1600
 MIN_L2_QUERY_CHARS = 15
 MIN_L2_QUERY_WORDS = 3
 MAX_L2_CONVERSATION_MESSAGES = 1
-DEFAULT_SIMILARITY_THRESHOLD = 0.92
+DEFAULT_SIMILARITY_THRESHOLD = 1.01
 MAX_BYPASS_TEMPERATURE = 0.3
 
+# L2 semantic matching is disabled by default (> 1.0) because bi-encoder cosine
+# similarity can collide on antonyms/entity swaps (e.g., enable vs. disable 2FA).
 PROFILE_SIMILARITY_THRESHOLDS: dict[str, float] = {
-    "eco": 0.90,
-    "balanced": 0.92,
-    "aggressive": 0.90,
-    "quality": 0.95,
+    "eco": 1.01,
+    "balanced": 1.01,
+    "aggressive": 1.01,
+    "quality": 1.01,
     "default": DEFAULT_SIMILARITY_THRESHOLD,
 }
 _NON_CACHEABLE_FINISH_REASONS = frozenset({"error", "content_filter"})
@@ -514,7 +516,8 @@ class SemanticCache:
                 logger.warning("cache_l1_lookup_failed", tenant_id=tenant_id, error=str(exc))
 
         # Tier 2: Semantic cosine similarity against tenant's normalized float32 ring buffer.
-        if self._embedder is None:
+        threshold = self._threshold_for(profile)
+        if self._embedder is None or threshold > 1.0:
             return CacheLookupResult(status="MISS")
 
         query_text = _embedding_query_text(messages)
@@ -566,7 +569,6 @@ class SemanticCache:
         best_idx = int(np.argmax(sims))
         best_sim = float(sims[best_idx])
 
-        threshold = self._threshold_for(profile)
         if best_sim >= threshold:
             matched = candidates[best_idx]
             active_ring = self._l2.get(tenant_id)
@@ -653,7 +655,7 @@ class SemanticCache:
                 logger.warning("cache_l1_store_failed", tenant_id=tenant_id, error=str(exc))
 
         # Tier 2: Embed off event loop (unless reused from miss), save in memory + Redis ZSET.
-        if self._embedder is None:
+        if self._embedder is None or self._threshold_for(profile) > 1.0:
             return
 
         query_text = _embedding_query_text(messages)

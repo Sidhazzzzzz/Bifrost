@@ -11,6 +11,12 @@ LONG_USER_TOKEN_THRESHOLD = 120
 PREVIEW_CHARS = 240
 MAX_JSON_BRACE_STARTS = 200
 MAX_JSON_SCAN_BYTES = 32768
+MAX_SHIELDS = 256
+MAX_SHIELD_RESTORE_PASSES = 4
+
+
+class _TooManyShields(Exception):
+    pass
 
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~")
 _UNCLOSED_FENCE_RE = re.compile(r"(?:```|~~~)[\s\S]*$")
@@ -140,7 +146,7 @@ def _extract_json_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _shield_segments(text: str) -> tuple[str, list[tuple[str, str]]]:
+def _shield_segments(text: str) -> tuple[str, list[tuple[str, str]], str, bool]:
     """Replace code blocks, inline code, URLs, and valid JSON with immutable tokens."""
     shields: list[tuple[str, str]] = []
     prefix = "__BFSHIELD_"
@@ -148,38 +154,65 @@ def _shield_segments(text: str) -> tuple[str, list[tuple[str, str]]]:
         prefix += "X_"
 
     def _add(raw: str) -> str:
+        if len(shields) >= MAX_SHIELDS:
+            raise _TooManyShields
         token = f"{prefix}{len(shields)}__"
         shields.append((token, raw))
         return token
 
-    # 1. Fenced code blocks (closed first, then unclosed tail) stay byte-identical.
-    work = _FENCED_CODE_RE.sub(lambda m: _add(m.group(0)), text)
-    work = _UNCLOSED_FENCE_RE.sub(lambda m: _add(m.group(0)), work)
+    try:
+        # 1. Fenced code blocks (closed first, then unclosed tail) stay byte-identical.
+        work = _FENCED_CODE_RE.sub(lambda m: _add(m.group(0)), text)
+        work = _UNCLOSED_FENCE_RE.sub(lambda m: _add(m.group(0)), work)
 
-    # 2. Inline backtick code spans.
-    work = _INLINE_CODE_RE.sub(lambda m: _add(m.group(0)), work)
+        # 2. Inline backtick code spans.
+        work = _INLINE_CODE_RE.sub(lambda m: _add(m.group(0)), work)
 
-    # 3. Valid JSON payloads.
-    json_spans = _extract_json_spans(work)
-    if json_spans:
-        parts: list[str] = []
-        cursor = 0
-        for start, end in json_spans:
-            parts.append(work[cursor:start])
-            parts.append(_add(work[start:end]))
-            cursor = end
-        parts.append(work[cursor:])
-        work = "".join(parts)
+        # 3. Valid JSON payloads.
+        json_spans = _extract_json_spans(work)
+        if json_spans:
+            parts: list[str] = []
+            cursor = 0
+            for start, end in json_spans:
+                parts.append(work[cursor:start])
+                parts.append(_add(work[start:end]))
+                cursor = end
+            parts.append(work[cursor:])
+            work = "".join(parts)
 
-    # 4. URLs.
-    work = _URL_RE.sub(lambda m: _add(m.group(0)), work)
-    return work, shields
+        # 4. URLs.
+        work = _URL_RE.sub(lambda m: _add(m.group(0)), work)
+    except _TooManyShields:
+        return text, [], prefix, True
+    return work, shields, prefix, False
 
 
-def _restore_shields(text: str, shields: Sequence[tuple[str, str]]) -> str:
+def _restore_shields(
+    text: str,
+    shields: Sequence[tuple[str, str]],
+    *,
+    prefix: str = "__BFSHIELD_",
+) -> str:
+    if not shields:
+        return text
+    lookup = dict(shields)
+    pattern = re.compile(rf"{re.escape(prefix)}\d+__")
     result = text
-    for token, raw in reversed(shields):
-        result = result.replace(token, raw)
+    for _ in range(MAX_SHIELD_RESTORE_PASSES):
+        replaced = False
+
+        def _sub(match: re.Match[str]) -> str:
+            nonlocal replaced
+            tok = match.group(0)
+            raw = lookup.get(tok)
+            if raw is None:
+                return tok
+            replaced = True
+            return raw
+
+        result = pattern.sub(_sub, result)
+        if not replaced or prefix not in result:
+            break
     return result
 
 
@@ -209,7 +242,9 @@ def _compress_text(text: str, *, role: str, profile: str, orig_tokens: int) -> s
     if len(text.strip()) < MIN_COMPRESS_CHARS or orig_tokens < MIN_COMPRESS_TOKENS:
         return text
 
-    work, shields = _shield_segments(text)
+    work, shields, prefix, overflow = _shield_segments(text)
+    if overflow:
+        return text
 
     # Pass 1: Whitespace collapse.
     work = _collapse_whitespace(work)
@@ -230,7 +265,7 @@ def _compress_text(text: str, *, role: str, profile: str, orig_tokens: int) -> s
 
     # Re-collapse whitespace introduced by removals, then restore protected segments verbatim.
     work = _collapse_whitespace(work)
-    restored = _restore_shields(work, shields)
+    restored = _restore_shields(work, shields, prefix=prefix)
     return restored
 
 

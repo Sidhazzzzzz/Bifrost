@@ -50,13 +50,18 @@ _STRICT_CSP = (
     b"content-security-policy",
     b"default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
 )
+_HSTS_HEADER = (
+    b"strict-transport-security",
+    b"max-age=31536000; includeSubDomains",
+)
 
 
 class SecurityHeadersMiddleware:
     """Pure ASGI middleware applying OWASP security headers without buffering streams."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, *, is_production: bool = False) -> None:
         self.app = app
+        self.is_production = is_production
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -73,6 +78,8 @@ class SecurityHeadersMiddleware:
                 for name, value in _SECURITY_HEADERS:
                     if name not in existing:
                         raw_headers.append((name, value))
+                if self.is_production and _HSTS_HEADER[0] not in existing:
+                    raw_headers.append(_HSTS_HEADER)
                 if not skip_csp and _STRICT_CSP[0] not in existing:
                     raw_headers.append(_STRICT_CSP)
                 message = {**message, "headers": raw_headers}
@@ -182,7 +189,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await app.state.db_engine.dispose()
             logger.info("shutdown", env=cfg.ENV)
 
-    app = FastAPI(title="Bifrost v2", version="2.0.0", lifespan=lifespan)
+    is_production = cfg.ENV.strip().lower() == "production"
+    app = FastAPI(
+        title="Bifrost v2",
+        version="2.0.0",
+        lifespan=lifespan,
+        docs_url=None if is_production else "/docs",
+        redoc_url=None if is_production else "/redoc",
+        openapi_url=None if is_production else "/openapi.json",
+    )
     app.state.settings = cfg
     app.state.circuit_breakers = CircuitBreakerRegistry()
 
@@ -195,7 +210,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=_CORS_ALLOW_HEADERS,
         expose_headers=BIFROST_EXPOSED_HEADERS,
     )
-    app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware, is_production=is_production)
 
     app.include_router(proxy_router)
     app.include_router(analytics_router)

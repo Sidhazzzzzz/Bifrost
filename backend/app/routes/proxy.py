@@ -72,6 +72,25 @@ BIFROST_EXPOSED_HEADERS = [
 ]
 
 
+def _is_printable_ascii(value: str) -> bool:
+    return bool(value) and value.isascii() and all(33 <= ord(ch) <= 126 for ch in value)
+
+
+def _extract_upstream_host(url: str) -> str:
+    parsed = urlparse(url)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Upstream URL must not contain embedded credentials")
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        return ""
+    port = parsed.port
+    default_port = 443 if parsed.scheme == "https" else 80
+    host_fmt = f"[{hostname}]" if ":" in hostname else hostname
+    if port is not None and port != default_port:
+        return f"{host_fmt}:{port}"
+    return host_fmt
+
+
 class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     model: str
@@ -426,15 +445,25 @@ async def chat_completions(
     timings["guard_ms"] = round((time.perf_counter() - t0) * 1000, 2)
 
     t0 = time.perf_counter()
-    tokens_in_orig = count_messages_tokens(body.messages, body.model)
+    tokens_in_orig = await asyncio.to_thread(count_messages_tokens, body.messages, body.model)
     redacted_messages, redaction_count, redaction_tags = await asyncio.to_thread(
         _redact_messages, body.messages
     )
     timings["redact_ms"] = round((time.perf_counter() - t0) * 1000, 2)
 
     provider_key = x_provider_key.strip() if x_provider_key and x_provider_key.strip() else None
+    if provider_key is not None and not _is_printable_ascii(provider_key):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid X-Provider-Key header: must contain printable ASCII characters only",
+        )
     custom_upstream = x_upstream_url.strip() if x_upstream_url and x_upstream_url.strip() else None
-    upstream_host = urlparse(custom_upstream).netloc.lower() if custom_upstream else ""
+    upstream_host = ""
+    if custom_upstream is not None:
+        try:
+            upstream_host = _extract_upstream_host(custom_upstream)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if provider_key is not None:
         mode = "live"
     elif cfg.SANDBOX_MODE:
@@ -454,7 +483,8 @@ async def chat_completions(
     functions_arg = getattr(body, "functions", None)
     function_call_arg = getattr(body, "function_call", None)
     bypass = (
-        custom_upstream is not None
+        auth.is_sandbox
+        or custom_upstream is not None
         or is_anon_byok
         or should_bypass_cache(
             temperature=getattr(body, "temperature", None), n=getattr(body, "n", None),
@@ -557,7 +587,9 @@ async def chat_completions(
     timings["route_ms"] = round((time.perf_counter() - t0) * 1000, 2)
 
     t0 = time.perf_counter()
-    comp = compress_messages(redacted_messages, profile=profile, model=body.model)
+    comp = await asyncio.to_thread(
+        compress_messages, redacted_messages, profile=profile, model=body.model
+    )
     timings["compress_ms"] = round((time.perf_counter() - t0) * 1000, 2)
     if is_anon_byok:
         ctx["diff_payload"] = {

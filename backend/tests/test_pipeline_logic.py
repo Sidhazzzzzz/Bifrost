@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from app.config import Settings
-from app.db.models import RequestLog
+from app.db.models import ApiKey, RequestLog, Tenant, generate_virtual_key
 from app.main import create_app
 from app.pipeline.cache import PROFILE_SIMILARITY_THRESHOLDS, SemanticCache
 from app.pipeline.compressor import compress_messages
@@ -97,9 +97,27 @@ async def real_pipeline_app(tmp_path: Path) -> AsyncIterator[tuple[Any, _FakeRed
         app.state.redis = fake_redis
         use_fallback = os.getenv("BIFROST_TEST_EMBEDDER") == "1"
         app.state.embedder = await EmbeddingEngine.create(use_test_fallback=use_fallback)
-        app.state.cache = SemanticCache(redis_client=fake_redis, embedder=app.state.embedder)
+        app.state.cache = SemanticCache(
+            redis_client=fake_redis,
+            embedder=app.state.embedder,
+            thresholds={
+                "eco": 0.90,
+                "balanced": 0.92,
+                "aggressive": 0.90,
+                "quality": 0.95,
+                "default": 0.92,
+            },
+        )
         app.state.router = await ComplexityRouter.create(DEFAULT_ROUTER_MODEL_PATH)
         app.state.sandbox_stream_delay_s = 0.0
+        raw_key, key_prefix, key_hash = generate_virtual_key()
+        async with app.state.session_factory() as session:
+            tenant = Tenant(name="Logic Test Tenant", daily_budget_usd=10.0)
+            session.add(tenant)
+            await session.flush()
+            session.add(ApiKey(tenant_id=tenant.id, key_prefix=key_prefix, key_hash=key_hash))
+            await session.commit()
+        app.state.test_auth_headers = {"Authorization": f"Bearer {raw_key}"}
         yield app, fake_redis
 
 
@@ -107,12 +125,14 @@ async def test_halting_proof_never_matches_hi_standalone_or_turn_2(
     real_pipeline_app: tuple[Any, _FakeRedis],
 ) -> None:
     app, _ = real_pipeline_app
+    hdrs = app.state.test_auth_headers
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
         base_url="http://test",
     ) as client:
         r1 = await client.post(
             "/v1/chat/completions",
+            headers=hdrs,
             json={"model": "gpt-4o", "messages": [{"role": "user", "content": HALTING_PROMPT}]},
         )
         assert r1.status_code == 200
@@ -123,6 +143,7 @@ async def test_halting_proof_never_matches_hi_standalone_or_turn_2(
         # Standalone short greeting must NEVER hit L2 semantic cache.
         r_hi = await client.post(
             "/v1/chat/completions",
+            headers=hdrs,
             json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
         )
         assert r_hi.status_code == 200
@@ -135,6 +156,7 @@ async def test_halting_proof_never_matches_hi_standalone_or_turn_2(
         # Turn 2 "hi" following the Halting Problem proof must NEVER hit L2 cache.
         r_turn2 = await client.post(
             "/v1/chat/completions",
+            headers=hdrs,
             json={
                 "model": "gpt-4o",
                 "messages": [
@@ -160,12 +182,14 @@ async def test_unrelated_prompts_no_false_l2_collision_and_strict_thresholds(
         assert threshold >= 0.90, f"Profile {profile} threshold too loose: {threshold}"
 
     app, _ = real_pipeline_app
+    hdrs = app.state.test_auth_headers
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
         base_url="http://test",
     ) as client:
         r1 = await client.post(
             "/v1/chat/completions",
+            headers=hdrs,
             json={
                 "model": "gpt-4o",
                 "messages": [{"role": "user", "content": "What is the capital of Japan?"}],
@@ -176,6 +200,7 @@ async def test_unrelated_prompts_no_false_l2_collision_and_strict_thresholds(
 
         r2 = await client.post(
             "/v1/chat/completions",
+            headers=hdrs,
             json={
                 "model": "gpt-4o",
                 "messages": [{"role": "user", "content": "What is the capital of France?"}],
@@ -186,6 +211,7 @@ async def test_unrelated_prompts_no_false_l2_collision_and_strict_thresholds(
 
         r3 = await client.post(
             "/v1/chat/completions",
+            headers=hdrs,
             json={
                 "model": "gpt-4o",
                 "messages": [
@@ -202,6 +228,7 @@ async def test_unrelated_prompts_no_false_l2_collision_and_strict_thresholds(
         # Very short prompts (<15 chars or <3 words) never enter L2 even if repeated via paraphrase.
         r_short = await client.post(
             "/v1/chat/completions",
+            headers=hdrs,
             json={"model": "gpt-4o", "messages": [{"role": "user", "content": "ok thanks"}]},
         )
         assert r_short.headers["X-Bifrost-Cache"] == "MISS"
@@ -232,12 +259,14 @@ async def test_multi_turn_complex_then_thanks_routes_fast_and_skips_l2(
     assert is_trivial_prompt([{"role": "user", "content": "prove P=NP"}]) is False
     assert is_trivial_prompt([{"role": "user", "content": "debug deadlock"}]) is False
 
+    hdrs = app.state.test_auth_headers
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
         base_url="http://test",
     ) as client:
         r1 = await client.post(
             "/v1/chat/completions",
+            headers=hdrs,
             json={"model": "gpt-4o", "messages": multi_turn},
         )
         assert r1.status_code == 200
@@ -247,6 +276,7 @@ async def test_multi_turn_complex_then_thanks_routes_fast_and_skips_l2(
         # Exact multi-turn repeat STILL hits L1 exact match.
         r2 = await client.post(
             "/v1/chat/completions",
+            headers=hdrs,
             json={"model": "gpt-4o", "messages": multi_turn},
         )
         assert r2.status_code == 200
@@ -256,6 +286,7 @@ async def test_multi_turn_complex_then_thanks_routes_fast_and_skips_l2(
         multi_turn_para = [*multi_turn[:-1], {"role": "user", "content": "thank you very much!"}]
         r3 = await client.post(
             "/v1/chat/completions",
+            headers=hdrs,
             json={"model": "gpt-4o", "messages": multi_turn_para},
         )
         assert r3.status_code == 200
@@ -264,7 +295,7 @@ async def test_multi_turn_complex_then_thanks_routes_fast_and_skips_l2(
         # Explicit Pin Route still overrides trivial-prompt fast path.
         r_pin = await client.post(
             "/v1/chat/completions",
-            headers={"X-Bifrost-Route": "pinned"},
+            headers={**hdrs, "X-Bifrost-Route": "pinned"},
             json={"model": "gpt-4o", "messages": multi_turn},
         )
         assert r_pin.status_code == 200

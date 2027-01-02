@@ -116,6 +116,15 @@ async def cp_app(tmp_path: Path) -> AsyncIterator[Any]:
 async def test_overview_timeseries_and_trace_inspector(cp_app: Any) -> None:
     transport = ASGITransport(app=cp_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Mint an authenticated virtual key scoped to sandbox so L1 cache is active.
+        key_resp = await client.post(
+            "/api/keys",
+            json={"rpm_limit": 60, "daily_budget_usd": 5.0},
+            headers={"Authorization": "Bearer adm_secret_test_key"},
+        )
+        assert key_resp.status_code == 201
+        auth_hdr = {"Authorization": f"Bearer {key_resp.json()['api_key']}"}
+
         # 1) Cache miss + fast route + verbose prompt for compression.
         verbose = (
             "Hello there, please can you kindly basically actually help explain simply "
@@ -124,7 +133,7 @@ async def test_overview_timeseries_and_trace_inspector(cp_app: Any) -> None:
         r1 = await client.post(
             "/v1/chat/completions",
             json={"model": "gpt-4o", "messages": [{"role": "user", "content": verbose}]},
-            headers={"X-Bifrost-Profile": "balanced"},
+            headers={**auth_hdr, "X-Bifrost-Profile": "balanced"},
         )
         assert r1.status_code == 200
         assert r1.headers["X-Bifrost-Model-Served"] == "gpt-4o-mini"
@@ -133,7 +142,7 @@ async def test_overview_timeseries_and_trace_inspector(cp_app: Any) -> None:
         r2 = await client.post(
             "/v1/chat/completions",
             json={"model": "gpt-4o", "messages": [{"role": "user", "content": verbose}]},
-            headers={"X-Bifrost-Profile": "balanced"},
+            headers={**auth_hdr, "X-Bifrost-Profile": "balanced"},
         )
         assert r2.status_code == 200
         assert r2.headers["X-Bifrost-Cache"] == "L1_EXACT"
@@ -146,7 +155,11 @@ async def test_overview_timeseries_and_trace_inspector(cp_app: Any) -> None:
                 "model": "gpt-4o",
                 "messages": [{"role": "user", "content": "Prove Dijkstra correctness."}],
             },
-            headers={"X-Bifrost-Profile": "quality", "X-Bifrost-Cache-Bypass": "true"},
+            headers={
+                **auth_hdr,
+                "X-Bifrost-Profile": "quality",
+                "X-Bifrost-Cache-Bypass": "true",
+            },
         )
         assert r3.status_code == 200
         assert r3.headers["X-Bifrost-Model-Served"] == "gpt-4o"
