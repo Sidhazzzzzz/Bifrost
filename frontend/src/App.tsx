@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, Menu } from "lucide-react";
 import {
+  ApiError,
   getSystemStatus,
   isNetworkOrColdStartError,
   type BifrostProfile,
@@ -93,12 +94,12 @@ function PageFallback() {
 
 const STATUS_POLL_MS = 15_000;
 const PROBE_TIMEOUT_MS = 10_000;
-const WAKE_MAX_MS = 75_000;
+const WAKE_MAX_MS = 90_000;
 const WAKE_BASE_DELAY_MS = 4_000;
 const WAKE_MAX_DELAY_MS = 6_000;
 
 export function App() {
-  const { workspace } = useWorkspace();
+  const { workspace, isPrivate, resetToSandbox } = useWorkspace();
   const [route, setRoute] = useState<RouteState>(parseHash);
   const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
   const [connectOpen, setConnectOpen] = useState<boolean>(false);
@@ -108,6 +109,7 @@ export function App() {
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [gatewayState, setGatewayState] = useState<GatewayState>("checking");
   const [statusError, setStatusError] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [gatewayOnlineTick, setGatewayOnlineTick] = useState<number>(0);
 
   // Shared Playground controls so ConnectModal always reflects active selection
@@ -121,6 +123,10 @@ export function App() {
   const wakeStartRef = useRef<number | null>(null);
   const wakeAttemptRef = useRef<number>(0);
   const gatewayStateRef = useRef<GatewayState>("checking");
+  const isPrivateRef = useRef<boolean>(isPrivate);
+  isPrivateRef.current = isPrivate;
+  const authErrorRef = useRef<string | null>(authError);
+  authErrorRef.current = authError;
 
   const clearScheduledProbe = useCallback(() => {
     if (timerRef.current !== null) {
@@ -148,17 +154,30 @@ export function App() {
       gatewayStateRef.current = "online";
       setStatus(s);
       setStatusError(null);
+      setAuthError(null);
       setGatewayState("online");
       if (wasRecovering) {
         setGatewayOnlineTick((n) => n + 1);
       }
 
-      timerRef.current = window.setTimeout(() => {
-        void runProbe();
-      }, STATUS_POLL_MS);
+      if (document.visibilityState !== "hidden") {
+        timerRef.current = window.setTimeout(() => {
+          void runProbe();
+        }, STATUS_POLL_MS);
+      }
     } catch (err) {
       window.clearTimeout(timeoutId);
       if (!mountedRef.current || abortRef.current !== controller) return;
+
+      if (err instanceof ApiError && err.status === 401 && isPrivateRef.current) {
+        wakeStartRef.current = null;
+        wakeAttemptRef.current = 0;
+        gatewayStateRef.current = "online";
+        setGatewayState("online");
+        setStatusError(null);
+        setAuthError("Workspace key revoked or invalid");
+        return;
+      }
 
       if (!isNetworkOrColdStartError(err)) {
         wakeStartRef.current = null;
@@ -178,7 +197,7 @@ export function App() {
       if (elapsed >= WAKE_MAX_MS) {
         gatewayStateRef.current = "offline";
         setGatewayState("offline");
-        setStatusError("Gateway did not respond after 75s.");
+        setStatusError("Gateway did not respond after 90s.");
         return;
       }
 
@@ -192,9 +211,11 @@ export function App() {
       );
       const delay = Math.max(1_000, Math.min(rawDelay, WAKE_MAX_MS - elapsed));
       wakeAttemptRef.current += 1;
-      timerRef.current = window.setTimeout(() => {
-        void runProbe();
-      }, delay);
+      if (document.visibilityState !== "hidden") {
+        timerRef.current = window.setTimeout(() => {
+          void runProbe();
+        }, delay);
+      }
     }
   }, [clearScheduledProbe]);
 
@@ -217,18 +238,31 @@ export function App() {
     gatewayStateRef.current = "waking";
     setGatewayState("waking");
     setStatusError(null);
+    setAuthError(null);
     void runProbe();
   }, [runProbe]);
 
   useEffect(() => {
     mountedRef.current = true;
-    void runProbe();
+    setAuthError(null);
+    if (document.visibilityState !== "hidden") {
+      void runProbe();
+    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        clearScheduledProbe();
+      } else if (!authErrorRef.current && gatewayStateRef.current !== "offline") {
+        void runProbe();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       mountedRef.current = false;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       clearScheduledProbe();
       abortRef.current?.abort();
     };
-  }, [runProbe, clearScheduledProbe, workspace.tenantId]);
+  }, [runProbe, clearScheduledProbe, workspace.tenantId, workspace.apiKey]);
 
   useEffect(() => {
     const onRouteChange = () => setRoute(parseHash());
@@ -297,6 +331,7 @@ export function App() {
         status={status}
         gatewayState={gatewayState}
         statusError={statusError}
+        authError={authError}
         onRetryGateway={handleRetryGateway}
         onOpenConnect={() => setConnectOpen(true)}
         onOpenGuide={openTabGuide}
@@ -311,6 +346,7 @@ export function App() {
         status={status}
         gatewayState={gatewayState}
         statusError={statusError}
+        authError={authError}
         onRetryGateway={handleRetryGateway}
         onOpenConnect={() => setConnectOpen(true)}
         onOpenGuide={openTabGuide}
@@ -385,6 +421,33 @@ export function App() {
         </header>
 
         <main className="min-w-0 flex-1">
+          {authError && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-5 py-2.5 text-xs text-amber-800 dark:text-amber-300 lg:px-7"
+            >
+              <span className="font-mono">{authError}</span>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setWorkspaceOpen(true)}
+                  className="btn-secondary py-1 text-xs"
+                >
+                  Reconnect
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthError(null);
+                    resetToSandbox();
+                  }}
+                  className="btn-primary py-1 text-xs"
+                >
+                  Switch to Sandbox
+                </button>
+              </div>
+            </div>
+          )}
           {/* Keep Playground mounted across tab switches so thread, SSE stream, and BYOK key survive */}
           <div className={route.tab === "playground" ? "block min-w-0 animate-page-in" : "hidden"}>
             <Suspense fallback={<PageFallback />}>
@@ -422,12 +485,22 @@ export function App() {
                 {route.tab === "traces" && (
                   <TracesPage
                     key={`traces-${workspace.tenantId}`}
+                    gatewayState={gatewayState}
+                    statusError={statusError}
+                    gatewayOnlineTick={gatewayOnlineTick}
+                    onGatewayUnreachable={handleGatewayUnreachable}
+                    onRetryGateway={handleRetryGateway}
                     onOpenGuide={openTabGuide}
                   />
                 )}
                 {route.tab === "keys" && (
                   <KeysPage
                     key={`keys-${workspace.tenantId}`}
+                    gatewayState={gatewayState}
+                    statusError={statusError}
+                    gatewayOnlineTick={gatewayOnlineTick}
+                    onGatewayUnreachable={handleGatewayUnreachable}
+                    onRetryGateway={handleRetryGateway}
                     onOpenGuide={openTabGuide}
                   />
                 )}

@@ -5,12 +5,20 @@ import {
   ChevronRight,
   Copy,
   HelpCircle,
+  Loader2,
   RefreshCw,
   Search,
   X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { getRequestDetail, getRequests, type TraceRecord } from "../lib/api";
+import {
+  getRequestDetail,
+  getRequests,
+  isNetworkOrColdStartError,
+  type GatewayState,
+  type TraceRecord,
+} from "../lib/api";
+import { useWorkspace } from "../lib/workspace";
 import {
   formatDateTime,
   formatMs,
@@ -50,10 +58,23 @@ const PROFILE_OPTIONS: SelectOption<string>[] = [
 ];
 
 interface TracesPageProps {
+  gatewayState: GatewayState;
+  statusError: string | null;
+  gatewayOnlineTick: number;
+  onGatewayUnreachable: () => void;
+  onRetryGateway: () => void;
   onOpenGuide: () => void;
 }
 
-export function TracesPage({ onOpenGuide }: TracesPageProps) {
+export function TracesPage({
+  gatewayState,
+  statusError,
+  gatewayOnlineTick,
+  onGatewayUnreachable,
+  onRetryGateway,
+  onOpenGuide,
+}: TracesPageProps) {
+  const { isPrivate } = useWorkspace();
   const { toast } = useToast();
   const [items, setItems] = useState<TraceRecord[]>([]);
   const [total, setTotal] = useState<number>(0);
@@ -67,10 +88,14 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
 
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [isColdStartError, setIsColdStartError] = useState<boolean>(false);
   const [selected, setSelected] = useState<TraceRecord | null>(null);
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const detailAbortRef = useRef<AbortController | null>(null);
   const detailSeqRef = useRef<number>(0);
+  const listAbortRef = useRef<AbortController | null>(null);
+  const listSeqRef = useRef<number>(0);
+  const lastOnlineTickRef = useRef<number>(gatewayOnlineTick);
 
   const closeDetail = useCallback(() => {
     detailSeqRef.current += 1;
@@ -84,6 +109,8 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
     () => () => {
       detailSeqRef.current += 1;
       detailAbortRef.current?.abort();
+      listSeqRef.current += 1;
+      listAbortRef.current?.abort();
     },
     []
   );
@@ -100,34 +127,69 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
 
   const load = useCallback(
     async (notify = false) => {
+      const seq = ++listSeqRef.current;
+      listAbortRef.current?.abort();
+      const controller = new AbortController();
+      listAbortRef.current = controller;
+
       setLoading(true);
       setError(null);
+      setIsColdStartError(false);
       try {
-        const res = await getRequests({
-          limit: PAGE_SIZE,
-          offset,
-          cache_status: cacheFilter || undefined,
-          profile: profileFilter || undefined,
-          escalated: escalatedOnly ? true : undefined,
-          q: debouncedQuery || undefined,
-        });
+        const res = await getRequests(
+          {
+            limit: PAGE_SIZE,
+            offset,
+            cache_status: cacheFilter || undefined,
+            profile: profileFilter || undefined,
+            escalated: escalatedOnly ? true : undefined,
+            q: debouncedQuery || undefined,
+          },
+          controller.signal
+        );
+        if (seq !== listSeqRef.current || controller.signal.aborted) return;
         setItems(res.items);
         setTotal(res.total);
         if (notify) toast("Traces refreshed", "success");
       } catch (err) {
+        if (seq !== listSeqRef.current || controller.signal.aborted) return;
         const message = err instanceof Error ? err.message : "Failed to load traces";
+        const coldStart = isNetworkOrColdStartError(err);
         setError(message);
-        if (notify) toast(message, "error");
+        setIsColdStartError(coldStart);
+        if (coldStart) {
+          onGatewayUnreachable();
+        } else if (notify) {
+          toast(message, "error");
+        }
       } finally {
-        setLoading(false);
+        if (seq === listSeqRef.current) {
+          listAbortRef.current = null;
+          setLoading(false);
+        }
       }
     },
-    [offset, cacheFilter, profileFilter, escalatedOnly, debouncedQuery, toast]
+    [
+      offset,
+      cacheFilter,
+      profileFilter,
+      escalatedOnly,
+      debouncedQuery,
+      onGatewayUnreachable,
+      toast,
+    ]
   );
 
   useEffect(() => {
     void load(false);
   }, [load]);
+
+  useEffect(() => {
+    if (gatewayOnlineTick > lastOnlineTickRef.current) {
+      lastOnlineTickRef.current = gatewayOnlineTick;
+      void load(false);
+    }
+  }, [gatewayOnlineTick, load]);
 
   useEffect(() => {
     if (!selected) return;
@@ -194,7 +256,7 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
           <h1 className="text-lg font-medium tracking-[-0.02em] text-zinc-900 dark:text-zinc-100">
             Traces
           </h1>
-          <p className="mt-0.5 text-xs text-zinc-500">
+          <p className="mt-0.5 text-xs text-ink-muted">
             Routing, cache, and redaction logs.
           </p>
         </div>
@@ -330,10 +392,44 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
         </span>
       </div>
 
-      {error && (
-        <div className="border-b border-rose-500/30 bg-rose-500/10 px-5 py-2.5 font-mono text-xs text-rose-600 dark:text-rose-400 lg:px-7">
-          {error}
+      {gatewayState === "waking" || (isColdStartError && gatewayState === "checking") ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/[0.08] px-5 py-2.5 font-mono text-xs text-amber-700 dark:text-amber-300 lg:px-7"
+        >
+          <span className="inline-flex items-center gap-2">
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+            <span>Waking up gateway (~50s)…</span>
+          </span>
+          <span className="text-[11px] text-amber-700/80 dark:text-amber-300/75">
+            Free-tier backend spins down when idle; retrying automatically.
+          </span>
         </div>
+      ) : (
+        (gatewayState === "offline" || (error && !isColdStartError)) && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 border-b border-rose-500/30 bg-rose-500/10 px-5 py-2.5 font-mono text-xs text-rose-600 dark:text-rose-400 lg:px-7"
+          >
+            <span>
+              {gatewayState === "offline"
+                ? `Gateway offline: ${statusError || "Gateway did not respond after 90s."}`
+                : error}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                if (gatewayState === "offline" || isColdStartError) onRetryGateway();
+                else void load(true);
+              }}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-rose-500/40 bg-canvas px-2.5 py-1 font-mono text-[11px] font-medium text-rose-600 transition-colors hover:bg-rose-500/10 dark:text-rose-300"
+            >
+              <RefreshCw className="h-3 w-3" />
+              Retry now
+            </button>
+          </div>
+        )
       )}
 
       {/* High-Density Scannable Log Table */}
@@ -741,7 +837,9 @@ export function TracesPage({ onOpenGuide }: TracesPageProps) {
                     </div>
                   ) : (
                     <p className="font-mono text-xs text-ink-faint">
-                      No compression preview recorded for this trace.
+                      {!isPrivate
+                        ? "Prompt previews are hidden in public sandbox mode."
+                        : "No compression preview recorded for this trace."}
                     </p>
                   )}
                 </div>

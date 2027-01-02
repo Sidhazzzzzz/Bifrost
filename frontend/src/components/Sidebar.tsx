@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import {
   Activity,
   ExternalLink,
@@ -27,6 +28,7 @@ interface SidebarProps {
   status: SystemStatus | null;
   gatewayState: GatewayState;
   statusError: string | null;
+  authError?: string | null;
   onRetryGateway: () => void;
   onOpenConnect: () => void;
   onOpenGuide: () => void;
@@ -56,6 +58,7 @@ function SidebarContent({
   status,
   gatewayState,
   statusError,
+  authError,
   onRetryGateway,
   onOpenConnect,
   onOpenGuide,
@@ -245,7 +248,12 @@ function SidebarContent({
             <span className="font-mono text-[10px] font-medium uppercase tracking-wider text-ink-faint">
               Gateway
             </span>
-            {gatewayState === "waking" ? (
+            {authError ? (
+              <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                KEY INVALID
+              </span>
+            ) : gatewayState === "waking" ? (
               <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-medium text-amber-600 dark:text-amber-400">
                 <Loader2 className="h-3 w-3 animate-spin" />
                 WAKING
@@ -282,7 +290,11 @@ function SidebarContent({
             )}
           </div>
 
-          {gatewayState === "waking" ? (
+          {authError ? (
+            <p className="font-mono text-[10px] leading-snug text-amber-700 dark:text-amber-300/90">
+              {authError}
+            </p>
+          ) : gatewayState === "waking" ? (
             <p className="font-mono text-[10px] leading-snug text-amber-700 dark:text-amber-300/90">
               Waking up gateway (~50s)…
             </p>
@@ -357,8 +369,21 @@ export function Sidebar(props: SidebarProps) {
 }
 
 export function MobileDrawer({ open, onClose, ...props }: MobileDrawerProps) {
+  const drawerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = drawerRef.current;
+    if (!el) return;
+    if (open) {
+      el.removeAttribute("inert");
+    } else {
+      el.setAttribute("inert", "");
+    }
+  }, [open]);
+
   return (
     <div
+      ref={drawerRef}
       className={`fixed inset-0 z-50 lg:hidden ${open ? "pointer-events-auto" : "pointer-events-none"}`}
       aria-hidden={!open}
     >

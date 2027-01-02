@@ -21,11 +21,13 @@ Instead, report suspected issues privately via [GitHub Security Advisories](http
 
 ## Data & Secret Handling
 
-- **Virtual keys (`bf_live_*`):** Only the short prefix and SHA-256 hash (`key_hash`) are persisted in PostgreSQL. Plaintext keys are returned once on creation/rotation and never stored or logged.
-- **BYOK upstream keys (`X-Provider-Key`):** Held in request-scoped memory only to proxy the upstream call. They are scrubbed from application logs, traces, and telemetry records.
-- **Pre-cache / pre-upstream redaction:** PII and secret redaction (API keys, JWTs, emails, phone numbers, Luhn-valid cards) runs before L1/L2 cache lookups, cache writes, upstream dispatch, and prompt-preview storage.
-- **Environment-enforced access control:** `CORS_ORIGINS` uses an explicit allowlist, and cross-tenant admin/audit access requires `ADMIN_API_KEY` (loaded from environment variables). Anonymous sandbox requests are scoped to the read-only `sandbox` tenant and IP rate-limited.
-- **SSRF protection:** Custom `X-Upstream-URL` targets allow `http`/`https` only, resolve DNS asynchronously, reject non-global IPs (`not ip.is_global`), and pin the validated IP on connect. Custom upstream requests bypass the shared cache and provider circuit breakers.
+- **Virtual keys (`bf_live_*`):** Only the short prefix and SHA-256 hash (`key_hash`) are persisted in PostgreSQL. Plaintext keys are returned once on creation/rotation and never stored or logged. Key rotation uses a conditional atomic `UPDATE ... WHERE revoked_at IS NULL`.
+- **RBAC & tenant isolation:** `owner`/`admin` keys can list, mint, rotate, and revoke keys. `member` keys receive HTTP `403` on `/api/keys` management endpoints and are scoped strictly to their own traces (`RequestLog.key_id`) on `/api/requests`.
+- **BYOK upstream keys (`X-Provider-Key`):** Validated as printable ASCII, held in request-scoped memory only to proxy the upstream call, and scrubbed from application logs, traces, and telemetry records.
+- **Pre-cache / pre-upstream redaction:** Linear-time PII and secret redaction (API keys, Slack/Stripe tokens, PEM keys, JWTs, URL credentials, unquoted/quoted passwords, emails, phone numbers, Luhn-valid cards, anchored JSON secret keys) runs off the event loop before cache lookups, cache writes, upstream dispatch, and prompt-preview storage.
+- **Caching isolation:** Anonymous sandbox requests bypass shared caching. L1 exact caching is scoped per authenticated tenant/mode/upstream/model/profile/system-prompt/sampling params. L2 semantic caching is opt-in (disabled by default).
+- **Production hardening:** When `ENV=production`, `/docs`, `/redoc`, and `/openapi.json` are disabled and `Strict-Transport-Security` is enabled. When `SANDBOX_MODE=false`, `POST /api/workspaces` requires a valid `ADMIN_API_KEY` Bearer token (HTTP `403` otherwise). `CORS_ORIGINS` enforces an explicit allowlist and rejects `*`.
+- **SSRF protection:** Custom `X-Upstream-URL` targets allow `http`/`https` only, forbid embedded `user:pass` credentials, resolve DNS asynchronously, reject non-global IPs (`not ip.is_global`), and pin the validated IP on connect. Custom upstream requests bypass the shared cache and global provider circuit breakers.
 
 ## Scope & Caveats
 

@@ -103,6 +103,7 @@ export interface RequestFilters {
 export interface ApiKeyItem {
   id: string;
   key_prefix: string;
+  role?: "owner" | "member";
   rpm_limit: number;
   daily_budget_usd: number;
   revoked_at: string | null;
@@ -285,7 +286,10 @@ export function getTimeseries(days = 14): Promise<TimeseriesResponse> {
   return fetchJson(`/api/metrics/timeseries?days=${days}`);
 }
 
-export function getRequests(filters: RequestFilters = {}): Promise<RequestListResponse> {
+export function getRequests(
+  filters: RequestFilters = {},
+  signal?: AbortSignal
+): Promise<RequestListResponse> {
   const params = new URLSearchParams();
   params.set("limit", String(filters.limit ?? 25));
   params.set("offset", String(filters.offset ?? 0));
@@ -294,7 +298,7 @@ export function getRequests(filters: RequestFilters = {}): Promise<RequestListRe
   if (filters.profile) params.set("profile", filters.profile);
   if (filters.escalated !== undefined) params.set("escalated", String(filters.escalated));
   if (filters.q?.trim()) params.set("q", filters.q.trim());
-  return fetchJson(`/api/requests?${params.toString()}`);
+  return fetchJson(`/api/requests?${params.toString()}`, signal ? { signal } : undefined);
 }
 
 export function getRequestDetail(traceId: string, signal?: AbortSignal): Promise<TraceRecord> {
@@ -315,6 +319,12 @@ export function createKey(payload: CreateKeyPayload): Promise<CreateKeyResponse>
 export function revokeKey(keyId: string): Promise<ApiKeyItem> {
   return fetchJson(`/api/keys/${encodeURIComponent(keyId)}`, {
     method: "DELETE",
+  });
+}
+
+export function rotateKey(keyId: string): Promise<CreateKeyResponse> {
+  return fetchJson(`/api/keys/${encodeURIComponent(keyId)}/rotate`, {
+    method: "POST",
   });
 }
 

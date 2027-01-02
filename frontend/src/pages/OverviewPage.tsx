@@ -195,7 +195,7 @@ export function OverviewPage({
     (gatewayState === "offline" || Boolean(error && !isColdStartError));
   const offlineMessage =
     gatewayState === "offline"
-      ? statusError || (isColdStartError ? "Gateway did not respond after 75s." : error)
+      ? statusError || (isColdStartError ? "Gateway did not respond after 90s." : error)
       : error;
   const hasCostReduction = (overview?.cost_reduction_pct ?? 0) > 0;
   const hasCostSaved = (overview?.cost_saved_usd ?? 0) > 0;
@@ -222,7 +222,7 @@ export function OverviewPage({
           <h1 className="text-lg font-medium tracking-[-0.02em] text-zinc-900 dark:text-zinc-100">
             Overview
           </h1>
-          <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
+          <p className="mt-0.5 text-xs text-ink-muted">
             Spend, latency, and cache hit rate.
           </p>
         </div>
@@ -385,7 +385,9 @@ export function OverviewPage({
             <span className="truncate">
               {status?.sandbox_mode ? (
                 <>
-                  Cost Reduction<span className="hidden sm:inline"> (Simulated)</span>
+                  Cost Reduction{" "}
+                  <span className="sm:hidden">(Sim)</span>
+                  <span className="hidden sm:inline">(Simulated)</span>
                 </>
               ) : (
                 "Cost Reduction"
@@ -681,7 +683,7 @@ export function OverviewPage({
               </div>
             ) : (
               <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={chartData} margin={{ top: 6, right: 8, left: -4, bottom: 0 }}>
+                <LineChart data={chartData} margin={{ top: 6, right: 8, left: 4, bottom: 0 }}>
                   <CartesianGrid stroke={palette.grid} vertical={false} />
                   <XAxis
                     dataKey="label"
@@ -690,7 +692,7 @@ export function OverviewPage({
                     tickLine={false}
                   />
                   <YAxis
-                    width={56}
+                    width={68}
                     tick={{ fill: palette.axis, fontSize: 10, fontFamily: "JetBrains Mono" }}
                     axisLine={false}
                     tickLine={false}

@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, Check, Copy, KeyRound, Terminal, X } from "lucide-react";
 import { motion } from "motion/react";
 import { API_BASE_URL, type BifrostProfile } from "../lib/api";
+import { useFocusTrap } from "../lib/useFocusTrap";
 import { useToast } from "./Toast";
 
 type SdkTab = "python" | "typescript" | "curl" | "agentic";
@@ -29,7 +30,11 @@ function buildSnippets(model: string, profile: BifrostProfile): Record<SdkTab, s
 client = OpenAI(
     base_url="${baseUrl}",
     api_key="bf_live_YOUR_VIRTUAL_KEY",
-    default_headers={"X-Bifrost-Profile": "${profile}"},
+    default_headers={
+        "X-Bifrost-Profile": "${profile}",
+        # Optional: uncomment for Live BYOK mode (otherwise Sandbox mock)
+        # "X-Provider-Key": "sk-your-provider-key",
+    },
 )
 
 stream = client.chat.completions.create(
@@ -45,7 +50,11 @@ for chunk in stream:
 const client = new OpenAI({
   baseURL: "${baseUrl}",
   apiKey: "bf_live_YOUR_VIRTUAL_KEY",
-  defaultHeaders: { "X-Bifrost-Profile": "${profile}" },
+  defaultHeaders: {
+    "X-Bifrost-Profile": "${profile}",
+    // Optional: uncomment for Live BYOK mode (otherwise Sandbox mock)
+    // "X-Provider-Key": "sk-your-provider-key",
+  },
 });
 
 const completion = await client.chat.completions.create({
@@ -54,7 +63,8 @@ const completion = await client.chat.completions.create({
 });
 
 console.log(completion.choices[0].message.content);`,
-    curl: `curl -N ${baseUrl}/chat/completions \\
+    curl: `# Optional for Live BYOK, add: -H "X-Provider-Key: sk-your-provider-key"
+curl -N ${baseUrl}/chat/completions \\
   -H "Authorization: Bearer bf_live_YOUR_VIRTUAL_KEY" \\
   -H "X-Bifrost-Profile: ${profile}" \\
   -H "Content-Type: application/json" \\
@@ -70,7 +80,10 @@ llm = ChatOpenAI(
     base_url="${baseUrl}",
     api_key="bf_live_YOUR_VIRTUAL_KEY",
     model="${model}",
-    default_headers={"X-Bifrost-Profile": "${profile}"},
+    default_headers={
+        "X-Bifrost-Profile": "${profile}",
+        # Optional: "X-Provider-Key": "sk-your-provider-key",
+    },
 )
 
 # CrewAI (OpenAI-compatible LLM)
@@ -80,7 +93,10 @@ crew_llm = LLM(
     model="openai/${model}",
     base_url="${baseUrl}",
     api_key="bf_live_YOUR_VIRTUAL_KEY",
-    extra_headers={"X-Bifrost-Profile": "${profile}"},
+    extra_headers={
+        "X-Bifrost-Profile": "${profile}",
+        # Optional: "X-Provider-Key": "sk-your-provider-key",
+    },
 )`,
   };
 }
@@ -95,6 +111,8 @@ export function ConnectModal({
   const { toast } = useToast();
   const [tab, setTab] = useState<SdkTab>("python");
   const [copied, setCopied] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(dialogRef, open);
 
   const snippets = useMemo(() => buildSnippets(model, profile), [model, profile]);
   const code = snippets[tab];
@@ -133,7 +151,10 @@ export function ConnectModal({
         className="animate-backdrop-in absolute inset-0 bg-black/55 backdrop-blur-[2px]"
       />
 
-      <div className="animate-modal-in relative z-10 w-full max-w-2xl overflow-hidden rounded-xl border border-hairline-strong bg-surface shadow-2xl shadow-black/30">
+      <div
+        ref={dialogRef}
+        className="animate-modal-in relative z-10 w-full max-w-2xl overflow-hidden rounded-xl border border-hairline-strong bg-surface shadow-2xl shadow-black/30"
+      >
             {/* Header */}
             <div className="flex items-start justify-between gap-3 border-b border-hairline px-5 py-4">
               <div className="flex items-center gap-2.5">

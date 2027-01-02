@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowRight,
   ArrowUp,
@@ -8,8 +8,8 @@ import {
   Loader2,
   Lock,
   PanelRight,
+  RotateCw,
   SlidersHorizontal,
-  Sparkles,
   Square,
   SquarePen,
   Terminal,
@@ -23,6 +23,7 @@ import {
   type BifrostProfile,
   type ChatMessage,
 } from "../lib/api";
+import { useWorkspace } from "../lib/workspace";
 import { useToast } from "../components/Toast";
 import { Badge, CacheBadge } from "../components/Badge";
 import { PipelineXRay } from "../components/PipelineXRay";
@@ -118,15 +119,123 @@ const STARTER_CARDS: StarterPreset[] = [
   },
 ];
 
-const PARAPHRASE_PRESET: StarterPreset = {
-  id: "paraphrase-l2",
-  label: "Paraphrase L2",
-  badge: "L2 cache",
-  badgeTone: "emerald",
-  desc: "Tests semantic cache hit against Simple QA.",
-  prompt: "Tell me Japan's capital city in a single brief sentence.",
-  profile: "balanced",
-};
+function providerForModel(model: string, upstreamUrl: string): string {
+  if (upstreamUrl.trim()) return "custom";
+  const low = model.toLowerCase();
+  if (low.startsWith("claude")) return "anthropic";
+  if (low.startsWith("gemini")) return "google";
+  if (low.startsWith("sandbox")) return "sandbox";
+  return "openai";
+}
+
+function validateUpstreamUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return "Enter a valid URL starting with https://";
+  }
+  if (parsed.protocol === "https:") return null;
+  const host = parsed.hostname.toLowerCase();
+  if (
+    parsed.protocol === "http:" &&
+    (host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1")
+  ) {
+    return null;
+  }
+  return "Custom upstream URL must use https:// (http:// is allowed only for localhost / 127.0.0.1).";
+}
+
+function renderInlineMarkdown(line: string, keyPrefix: string): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let idx = 0;
+  while ((match = tokenRe.exec(line)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(line.slice(lastIndex, match.index));
+    }
+    const token = match[0];
+    if (token.startsWith("**") && token.endsWith("**")) {
+      nodes.push(
+        <strong key={`${keyPrefix}-b-${idx}`} className="font-semibold text-ink">
+          {token.slice(2, -2)}
+        </strong>
+      );
+    } else if (token.startsWith("`") && token.endsWith("`")) {
+      nodes.push(
+        <code
+          key={`${keyPrefix}-c-${idx}`}
+          className="rounded border border-hairline bg-subtle/70 px-1 py-0.5 font-mono text-[12px] text-ink"
+        >
+          {token.slice(1, -1)}
+        </code>
+      );
+    }
+    lastIndex = match.index + token.length;
+    idx += 1;
+  }
+  if (lastIndex < line.length) {
+    nodes.push(line.slice(lastIndex));
+  }
+  return nodes;
+}
+
+function SafeMarkdown({ text, streaming }: { text: string; streaming: boolean }) {
+  const lines = text.split("\n");
+  const blocks: ReactNode[] = [];
+  let bullets: string[] = [];
+  let blockIdx = 0;
+
+  const flushBullets = (isEnd: boolean) => {
+    if (bullets.length === 0) return;
+    const listItems = bullets;
+    bullets = [];
+    blocks.push(
+      <ul
+        key={`ul-${blockIdx++}`}
+        className="my-1.5 list-disc space-y-1 pl-5 text-[13.5px] leading-relaxed text-ink"
+      >
+        {listItems.map((item, i) => (
+          <li key={`li-${blockIdx}-${i}`}>
+            {renderInlineMarkdown(item, `li-${blockIdx}-${i}`)}
+            {isEnd && streaming && i === listItems.length - 1 && (
+              <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-sm bg-ink align-middle" />
+            )}
+          </li>
+        ))}
+      </ul>
+    );
+  };
+
+  lines.forEach((rawLine, i) => {
+    const isLast = i === lines.length - 1;
+    const bulletMatch = rawLine.match(/^\s*-\s+(.*)$/);
+    if (bulletMatch) {
+      bullets.push(bulletMatch[1]);
+      return;
+    }
+    flushBullets(false);
+    if (!rawLine.trim()) {
+      blocks.push(<div key={`sp-${blockIdx++}`} className="h-2" />);
+      return;
+    }
+    blocks.push(
+      <p key={`p-${blockIdx++}`} className="break-words text-[13.5px] leading-relaxed text-ink">
+        {renderInlineMarkdown(rawLine, `p-${blockIdx}`)}
+        {isLast && streaming && (
+          <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-sm bg-ink align-middle" />
+        )}
+      </p>
+    );
+  });
+  flushBullets(true);
+
+  return <Fragment>{blocks}</Fragment>;
+}
 
 interface ThreadMessage {
   id: string;
@@ -195,6 +304,7 @@ export function PlaygroundPage({
   resetSignal,
   sandboxMode = true,
 }: PlaygroundPageProps) {
+  const { isPrivate } = useWorkspace();
   const { toast } = useToast();
 
   // Request toggles
@@ -202,9 +312,27 @@ export function PlaygroundPage({
   const [cacheBypass, setCacheBypass] = useState<boolean>(false);
   const [routePin, setRoutePin] = useState<boolean>(false);
 
-  // Strictly in React memory state — NEVER persisted to localStorage/sessionStorage.
-  const [providerKey, setProviderKey] = useState<string>("");
+  // Scoped per provider strictly in React memory — NEVER persisted to browser storage.
+  const [providerKeys, setProviderKeys] = useState<Record<string, string>>({});
   const [upstreamUrl, setUpstreamUrl] = useState<string>("");
+  const activeProvider = providerForModel(model, upstreamUrl);
+  const providerKey = providerKeys[activeProvider] ?? "";
+  const upstreamUrlError = validateUpstreamUrl(upstreamUrl);
+
+  const setProviderKey = (nextKey: string) => {
+    setProviderKeys((prev) => ({ ...prev, [activeProvider]: nextKey }));
+  };
+
+  const handleModelChange = (nextModel: string) => {
+    const nextProvider = providerForModel(nextModel, upstreamUrl);
+    if (nextProvider !== activeProvider && providerKey.trim()) {
+      toast(
+        `Switched to ${nextProvider} — saved ${activeProvider} key will not be sent.`,
+        "info"
+      );
+    }
+    onModelChange(nextModel);
+  };
 
   // Popovers & layout
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
@@ -325,8 +453,13 @@ export function PlaygroundPage({
     if (!text || running) return;
     shouldAutoScrollRef.current = true;
 
+    if (upstreamUrlError) {
+      toast(upstreamUrlError, "error");
+      setSettingsOpen(true);
+      return;
+    }
+
     const effectiveProfile = overrideProfile ?? profile;
-    if (overrideProfile) onProfileChange(overrideProfile);
 
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -597,11 +730,11 @@ export function PlaygroundPage({
               <h1 className="mt-4 text-center text-lg font-medium tracking-[-0.02em] text-zinc-900 dark:text-zinc-100">
                 Bifrost
               </h1>
-              <p className="mt-1 max-w-md text-center text-xs text-zinc-500">
+              <p className="mt-1 max-w-md text-center text-xs text-ink-muted">
                 OpenAI-compatible LLM routing gateway.
               </p>
               {!isLiveMode && (
-                <p className="mt-1.5 text-center text-xs text-zinc-500">
+                <p className="mt-1.5 text-center text-xs text-ink-muted">
                   Sandbox mode ·{" "}
                   <button
                     type="button"
@@ -642,18 +775,11 @@ export function PlaygroundPage({
                 ))}
               </div>
 
-              {/* 1-Click Semantic Cache Paraphrase Pill */}
-              <button
-                type="button"
-                onClick={() =>
-                  void sendMessage(PARAPHRASE_PRESET.prompt, PARAPHRASE_PRESET.profile, {
-                    singleTurn: true,
-                  })
-                }
-                className="mt-4 rounded-full border border-zinc-200 bg-zinc-50/50 px-3.5 py-1.5 text-xs font-medium text-zinc-600 transition-colors hover:border-zinc-300 hover:text-zinc-900 focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-zinc-400 dark:hover:border-white/[0.16] dark:hover:text-zinc-200"
-              >
-                Try semantic cache paraphrase →
-              </button>
+              <p className="mt-4 text-center font-mono text-[11px] text-ink-faint">
+                {isPrivate
+                  ? "L1 exact caching is active for this private workspace."
+                  : "Connect a private workspace from the sidebar to enable L1 exact caching."}
+              </p>
             </div>
           ) : (
             <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-6 sm:px-6">
@@ -692,26 +818,27 @@ export function PlaygroundPage({
                       className="mt-0.5 h-6 w-6 shrink-0 rounded-md object-contain"
                     />
                     <div className="min-w-0 flex-1">
-                      {msg.error ? (
-                        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-600 dark:text-rose-400">
-                          {msg.error}
-                        </div>
-                      ) : msg.content ? (
-                        <div className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-ink">
-                          {msg.content}
-                          {msg.streaming && (
-                            <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-sm bg-ink align-middle" />
-                          )}
+                      {msg.content ? (
+                        <div className="space-y-1">
+                          <SafeMarkdown text={msg.content} streaming={msg.streaming} />
                         </div>
                       ) : msg.streaming ? (
                         <div className="flex items-center gap-2 py-1 font-mono text-xs text-ink-muted">
                           <Loader2 className="h-3.5 w-3.5 animate-spin text-ink-faint" />
                           Waiting for first token…
                         </div>
-                      ) : (
+                      ) : !msg.error ? (
                         <span className="font-mono text-xs text-ink-faint">
                           {msg.stopped ? "Generation stopped." : "Empty response."}
                         </span>
+                      ) : null}
+
+                      {msg.error && (
+                        <div
+                          className={`${msg.content ? "mt-2 " : ""}rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-600 dark:text-rose-400`}
+                        >
+                          {msg.error}
+                        </div>
                       )}
 
                       {(msg.headers || msg.elapsedMs !== null) && (
@@ -776,22 +903,28 @@ export function PlaygroundPage({
                 );
               })}
 
-              {!running && (
-                <div className="flex justify-start pl-9">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void sendMessage(PARAPHRASE_PRESET.prompt, PARAPHRASE_PRESET.profile, {
-                        singleTurn: true,
-                      })
-                    }
-                    className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface px-2.5 py-1 font-mono text-[10px] text-ink-muted transition-colors hover:border-emerald-500/40 hover:text-positive focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
-                  >
-                    <Sparkles className="h-3 w-3" />
-                    Send Paraphrase L2
-                  </button>
-                </div>
-              )}
+              {!running &&
+                isPrivate &&
+                (() => {
+                  const lastUser = [...messages].reverse().find((m) => m.role === "user");
+                  if (!lastUser) return null;
+                  return (
+                    <div className="flex justify-start pl-9">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void sendMessage(lastUser.content, lastUser.profile, {
+                            singleTurn: true,
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface px-2.5 py-1 font-mono text-[10px] text-ink-muted transition-colors hover:border-emerald-500/40 hover:text-positive focus:outline-none focus-visible:ring-1 focus-visible:ring-hairline-strong"
+                      >
+                        <RotateCw className="h-3 w-3" />
+                        Repeat exact prompt (L1)
+                      </button>
+                    </div>
+                  );
+                })()}
 
               <div ref={threadEndRef} />
             </div>
@@ -828,7 +961,7 @@ export function PlaygroundPage({
                     compact
                     placement="top"
                     value={model}
-                    onChange={onModelChange}
+                    onChange={handleModelChange}
                     options={MODEL_OPTIONS}
                     ariaLabel="Select model"
                     className="w-36 sm:w-40"
@@ -965,7 +1098,7 @@ export function PlaygroundPage({
                             </div>
                             <label className="block">
                               <span className="mb-1.5 block text-xs font-medium text-zinc-600 dark:text-zinc-400">
-                                Provider API Key
+                                Provider API Key ({activeProvider})
                               </span>
                               <input
                                 ref={providerKeyInputRef}
@@ -989,11 +1122,16 @@ export function PlaygroundPage({
                                 placeholder="https://api.openai.com/v1"
                                 className="input-field w-full font-mono text-[13px]"
                               />
+                              {upstreamUrlError && (
+                                <span className="mt-1 block font-mono text-[10px] text-rose-600 dark:text-rose-400">
+                                  {upstreamUrlError}
+                                </span>
+                              )}
                             </label>
                             <p className="text-[10px] leading-relaxed text-ink-faint">
-                              Provider keys stay in browser RAM only (never stored or logged).
-                              Virtual keys are SHA-256 hashed. Prompts are PII-redacted before
-                              caching or storage.
+                              Not saved in browser storage; forwarded in memory through Bifrost to
+                              your upstream provider. Virtual keys are SHA-256 hashed. Prompts are
+                              PII-redacted before caching or storage.
                             </p>
                           </div>
                         </motion.div>

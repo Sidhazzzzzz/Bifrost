@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { NavTab } from "./Sidebar";
 import { isTouchDevice } from "../lib/platform";
+import { useFocusTrap } from "../lib/useFocusTrap";
 import { useTheme } from "../lib/theme";
 
 interface CommandItem {
@@ -46,6 +47,8 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(dialogRef, open);
 
   const items = useMemo<CommandItem[]>(
     () => [
@@ -178,7 +181,10 @@ export function CommandPalette({
         className="animate-backdrop-in absolute inset-0 bg-black/55 backdrop-blur-[2px]"
       />
 
-      <div className="animate-modal-in relative z-10 w-full max-w-lg overflow-hidden rounded-xl border border-hairline-strong bg-surface shadow-2xl shadow-black/35">
+      <div
+        ref={dialogRef}
+        className="animate-modal-in relative z-10 w-full max-w-lg overflow-hidden rounded-xl border border-hairline-strong bg-surface shadow-2xl shadow-black/35"
+      >
             <div className="flex items-center gap-2.5 border-b border-hairline px-4 py-3">
               <Search className="h-4 w-4 shrink-0 text-ink-faint" />
               <input

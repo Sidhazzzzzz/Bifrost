@@ -18,6 +18,7 @@ import {
   type CreateWorkspaceResponse,
 } from "../lib/api";
 import { isValidWorkspaceKey, useWorkspace } from "../lib/workspace";
+import { useFocusTrap } from "../lib/useFocusTrap";
 import { useToast } from "./Toast";
 import { Switch } from "./ui/Switch";
 
@@ -30,7 +31,9 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
   const { workspace, isPrivate, setWorkspace, resetToSandbox } = useWorkspace();
   const { toast } = useToast();
 
-  const [step, setStep] = useState<"form" | "reveal" | "confirm-reset">("form");
+  const [step, setStep] = useState<"form" | "reveal" | "confirm-reset" | "confirm-overwrite">(
+    "form"
+  );
   const [mode, setMode] = useState<"create" | "existing">("create");
   const [name, setName] = useState<string>("");
   const [existingKey, setExistingKey] = useState<string>("");
@@ -41,6 +44,9 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
   const [created, setCreated] = useState<CreateWorkspaceResponse | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
   const verifySeqRef = useRef<number>(0);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useFocusTrap(dialogRef, open);
 
   useEffect(() => {
     verifySeqRef.current += 1;
@@ -64,7 +70,8 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
     if (!open || step === "reveal") return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (step === "confirm-reset") {
+        if (creating) return;
+        if (step === "confirm-reset" || step === "confirm-overwrite") {
           setStep("form");
         } else {
           onClose();
@@ -73,17 +80,12 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, step, onClose]);
+  }, [open, step, creating, onClose]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeWorkspaceAction = async () => {
     if (mode === "existing") {
       const key = existingKey.trim();
       const label = existingLabel.trim() || "Private Workspace";
-      if (!isValidWorkspaceKey(key)) {
-        setError("Invalid key format. Expected bf_live_<8 hex>_<32 hex>.");
-        return;
-      }
       const seq = ++verifySeqRef.current;
       setCreating(true);
       setError(null);
@@ -100,6 +102,7 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
         if (verifySeqRef.current !== seq) return;
         const msg = err instanceof Error ? err.message : "Failed to verify workspace key";
         setError(msg);
+        setStep("form");
         toast(msg, "error");
       } finally {
         if (verifySeqRef.current === seq) {
@@ -110,14 +113,12 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
     }
 
     const cleaned = name.trim();
-    if (!cleaned) {
-      setError("Enter a workspace name.");
-      return;
-    }
+    const seq = ++verifySeqRef.current;
     setCreating(true);
     setError(null);
     try {
       const ws = await createWorkspace(cleaned);
+      if (verifySeqRef.current !== seq) return;
       setCreated(ws);
       setWorkspace(
         { tenantId: ws.tenant_id, name: ws.name, apiKey: ws.api_key },
@@ -126,12 +127,37 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
       setStep("reveal");
       toast(`Switched to private workspace "${ws.name}"`, "success");
     } catch (err) {
+      if (verifySeqRef.current !== seq) return;
       const msg = err instanceof Error ? err.message : "Failed to create workspace";
       setError(msg);
+      setStep("form");
       toast(msg, "error");
     } finally {
-      setCreating(false);
+      if (verifySeqRef.current === seq) {
+        setCreating(false);
+      }
     }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (mode === "existing") {
+      const key = existingKey.trim();
+      if (!isValidWorkspaceKey(key)) {
+        setError("Invalid key format. Expected bf_live_<8 hex>_<32 hex>.");
+        return;
+      }
+    } else if (!name.trim()) {
+      setError("Enter a workspace name.");
+      return;
+    }
+
+    if (isPrivate) {
+      setError(null);
+      setStep("confirm-overwrite");
+      return;
+    }
+    await executeWorkspaceAction();
   };
 
   const handleCopy = async () => {
@@ -160,13 +186,15 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
       <div
         onClick={() => {
+          if (creating) return;
           if (step === "form") onClose();
-          else if (step === "confirm-reset") setStep("form");
+          else if (step === "confirm-reset" || step === "confirm-overwrite") setStep("form");
         }}
         className="animate-backdrop-in absolute inset-0 bg-black/55 backdrop-blur-[2px]"
       />
 
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="workspace-modal-title"
@@ -199,9 +227,12 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
                     </div>
                     <button
                       type="button"
-                      onClick={onClose}
+                      disabled={creating}
+                      onClick={() => {
+                        if (!creating) onClose();
+                      }}
                       aria-label="Close workspace modal"
-                      className="rounded p-1 text-ink-faint transition-colors hover:bg-subtle hover:text-ink"
+                      className="rounded p-1 text-ink-faint transition-colors hover:bg-subtle hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <X className="h-4 w-4" />
                     </button>
@@ -359,7 +390,14 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
                   </div>
 
                   <div className="flex items-center justify-end gap-2 border-t border-hairline bg-canvas/50 px-5 py-3">
-                    <button type="button" onClick={onClose} className="btn-secondary">
+                    <button
+                      type="button"
+                      disabled={creating}
+                      onClick={() => {
+                        if (!creating) onClose();
+                      }}
+                      className="btn-secondary"
+                    >
                       Cancel
                     </button>
                     <motion.button
@@ -385,6 +423,68 @@ export function WorkspaceModal({ open, onClose }: WorkspaceModalProps) {
                     </motion.button>
                   </div>
                 </motion.form>
+              ) : step === "confirm-overwrite" ? (
+                <motion.div
+                  key="ws-confirm-overwrite"
+                  initial={{ opacity: 0, x: 8 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: 8 }}
+                  transition={{ duration: 0.14 }}
+                >
+                  <div className="border-b border-hairline px-5 py-4">
+                    <h2
+                      id="workspace-modal-title"
+                      className="flex items-center gap-2 text-sm font-semibold text-ink"
+                    >
+                      <AlertTriangle className="h-4 w-4 text-amber-500" />
+                      Replace active workspace key?
+                    </h2>
+                    <p className="mt-0.5 text-xs text-ink-muted">
+                      Active workspace: <span className="font-mono text-ink">{workspace.name}</span>
+                    </p>
+                  </div>
+
+                  <div className="space-y-3 px-5 py-5">
+                    <div className="flex items-start gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-[11px] leading-relaxed text-amber-700 dark:text-amber-300">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        {mode === "create"
+                          ? "Creating a new workspace"
+                          : "Connecting another workspace"}{" "}
+                        will overwrite the <code className="font-mono">bf_live_*</code> key
+                        currently stored in this browser. Make sure you have saved it elsewhere
+                        first.
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-end gap-2 border-t border-hairline bg-canvas/50 px-5 py-3">
+                    <button
+                      type="button"
+                      disabled={creating}
+                      onClick={() => setStep("form")}
+                      className="btn-secondary"
+                    >
+                      Cancel
+                    </button>
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.97 }}
+                      disabled={creating}
+                      onClick={() => void executeWorkspaceAction()}
+                      className="btn-primary"
+                    >
+                      {creating && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                      {creating
+                        ? mode === "create"
+                          ? "Creating…"
+                          : "Verifying…"
+                        : mode === "create"
+                          ? "Overwrite & Create"
+                          : "Overwrite & Connect"}
+                    </motion.button>
+                  </div>
+                </motion.div>
               ) : step === "confirm-reset" ? (
                 <motion.div
                   key="ws-confirm-reset"

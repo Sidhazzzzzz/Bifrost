@@ -1,48 +1,80 @@
 {
-  "timestamp": "2026-12-28T13:41:26.023013+00:00",
-  "mode": "remote:http://backend:8000",
+  "timestamp": "2027-01-02T12:34:17.240822+00:00",
+  "mode": "local_sandbox_asgi_auth_key",
   "embedder_mode": "fastembed",
   "profile": "balanced",
   "model_requested": "gpt-4o",
   "total_requests": 100,
+  "l2_enabled_default": false,
+  "workload_disjoint_from_train": true,
   "cache": {
     "l1_hits": 20,
     "l1_hit_rate_pct": 20.0,
     "l1_repeat_recall_pct": 100.0,
-    "l2_hits": 16,
-    "l2_hit_rate_pct": 16.0,
-    "l2_paraphrase_recall_pct": 88.89,
-    "total_hit_rate_pct": 36.0,
-    "misses": 64
+    "l2_hits": 0,
+    "l2_hit_rate_pct": 0.0,
+    "l2_paraphrase_recall_pct": 0.0,
+    "total_hit_rate_pct": 20.0,
+    "misses": 80
   },
   "routing": {
-    "fast_count": 27,
-    "frontier_count": 37,
-    "fast_pct_of_misses": 42.19,
-    "frontier_pct_of_misses": 57.81,
-    "escalated_count": 2
+    "fast_count": 49,
+    "frontier_count": 31,
+    "fast_pct_of_misses": 61.25,
+    "frontier_pct_of_misses": 38.75,
+    "escalated_count": 0
   },
   "tokens": {
-    "in_orig": 4316,
-    "in_sent": 3167,
-    "saved": 1149,
-    "reduction_pct": 26.62
+    "in_orig": 3372,
+    "in_sent": 2257,
+    "saved": 1115,
+    "reduction_pct": 33.07
   },
   "cost_usd": {
-    "baseline": 0.05561,
-    "actual": 0.024882,
-    "saved": 0.030728,
-    "reduction_pct": 55.26
+    "baseline": 0.07196,
+    "actual": 0.025997,
+    "saved": 0.045963,
+    "reduction_pct": 63.87
   },
   "overhead_ms": {
-    "mean": 18.15,
-    "p50": 13.72,
-    "p95": 48.36,
-    "p99": 59.42
+    "mean": 18.96,
+    "p50": 14.79,
+    "p95": 33.52,
+    "p99": 49.23
   },
   "pii_redaction": {
     "secrets_injected": 12,
     "redactions_detected": 12,
     "recall_pct": 100.0
+  },
+  "antonym_false_hit_pairs": {
+    "pairs_tested": 4,
+    "false_hits": 0,
+    "pairs": [
+      {
+        "id": "2fa_enable_disable",
+        "prompt_a_cache": "MISS",
+        "prompt_b_cache": "MISS",
+        "false_hit": false
+      },
+      {
+        "id": "fx_usd_inr_direction",
+        "prompt_a_cache": "MISS",
+        "prompt_b_cache": "MISS",
+        "false_hit": false
+      },
+      {
+        "id": "dosage_adult_child",
+        "prompt_a_cache": "MISS",
+        "prompt_b_cache": "MISS",
+        "false_hit": false
+      },
+      {
+        "id": "month_march_may",
+        "prompt_a_cache": "MISS",
+        "prompt_b_cache": "MISS",
+        "false_hit": false
+      }
+    ]
   }
 }

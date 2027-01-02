@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -8,27 +8,53 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  RotateCw,
   X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { createKey, getKeys, revokeKey, type ApiKeyItem } from "../lib/api";
+import {
+  ApiError,
+  createKey,
+  getKeys,
+  isNetworkOrColdStartError,
+  revokeKey,
+  rotateKey,
+  type ApiKeyItem,
+  type GatewayState,
+} from "../lib/api";
 import { formatDateTime, formatUsd } from "../lib/format";
+import { useFocusTrap } from "../lib/useFocusTrap";
 import { useWorkspace } from "../lib/workspace";
 import { useToast } from "../components/Toast";
 
 interface KeysPageProps {
+  gatewayState: GatewayState;
+  statusError: string | null;
+  gatewayOnlineTick: number;
+  onGatewayUnreachable: () => void;
+  onRetryGateway: () => void;
   onOpenGuide: () => void;
 }
 
-export function KeysPage({ onOpenGuide }: KeysPageProps) {
-  const { workspace, isPrivate } = useWorkspace();
+export function KeysPage({
+  gatewayState,
+  statusError,
+  gatewayOnlineTick,
+  onGatewayUnreachable,
+  onRetryGateway,
+  onOpenGuide,
+}: KeysPageProps) {
+  const { workspace, isPrivate, setWorkspace } = useWorkspace();
   const { toast } = useToast();
   const [keys, setKeys] = useState<ApiKeyItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [isColdStartError, setIsColdStartError] = useState<boolean>(false);
+  const [forbidden, setForbidden] = useState<boolean>(false);
 
   // Modal state: "closed" | "form" | "reveal"
   const [modalStep, setModalStep] = useState<"closed" | "form" | "reveal">("closed");
+  const [revealTitle, setRevealTitle] = useState<string>("Save your secret key");
   const [rpmLimit, setRpmLimit] = useState<string>("60");
   const [dailyBudget, setDailyBudget] = useState<string>("5.0");
   const [formError, setFormError] = useState<string | null>(null);
@@ -36,32 +62,58 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
   const [newRawKey, setNewRawKey] = useState<string | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
 
-  // Inline revoke confirmation
+  // Inline revoke & rotate state
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [rotatingId, setRotatingId] = useState<string | null>(null);
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const lastOnlineTickRef = useRef<number>(gatewayOnlineTick);
+
+  useFocusTrap(modalRef, modalStep !== "closed");
 
   const load = useCallback(
     async (notify = false) => {
       setLoading(true);
       setError(null);
+      setIsColdStartError(false);
+      setForbidden(false);
       try {
         const data = await getKeys();
         setKeys(data);
         if (notify) toast("Virtual keys refreshed", "success");
       } catch (err) {
+        if (err instanceof ApiError && err.status === 403) {
+          setForbidden(true);
+          setKeys([]);
+          setError("Member keys cannot manage API keys — connect with an owner key.");
+          return;
+        }
         const message = err instanceof Error ? err.message : "Failed to load virtual keys";
+        const coldStart = isNetworkOrColdStartError(err);
         setError(message);
-        if (notify) toast(message, "error");
+        setIsColdStartError(coldStart);
+        if (coldStart) {
+          onGatewayUnreachable();
+        } else if (notify) {
+          toast(message, "error");
+        }
       } finally {
         setLoading(false);
       }
     },
-    [toast]
+    [onGatewayUnreachable, toast]
   );
 
   useEffect(() => {
     void load(false);
   }, [load]);
+
+  useEffect(() => {
+    if (gatewayOnlineTick > lastOnlineTickRef.current) {
+      lastOnlineTickRef.current = gatewayOnlineTick;
+      void load(false);
+    }
+  }, [gatewayOnlineTick, load]);
 
   // Allow Escape to close modal during form step only (avoid accidentally discarding revealed secret)
   useEffect(() => {
@@ -105,6 +157,7 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
     setCreating(true);
     try {
       const created = await createKey({ rpm_limit: rpm, daily_budget_usd: budget });
+      setRevealTitle("Save your secret key");
       setNewRawKey(created.api_key);
       setCopied(false);
       setModalStep("reveal");
@@ -148,6 +201,46 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
     }
   };
 
+  const handleRotate = async (k: ApiKeyItem, isActiveWorkspaceKey: boolean) => {
+    setRotatingId(k.id);
+    setError(null);
+    try {
+      const rotated = await rotateKey(k.id);
+      if (isActiveWorkspaceKey) {
+        setWorkspace(
+          {
+            tenantId: workspace.tenantId,
+            name: workspace.name,
+            apiKey: rotated.api_key,
+          },
+          workspace.persisted
+        );
+      }
+      setRevealTitle("Key rotated — save your new secret");
+      setNewRawKey(rotated.api_key);
+      setCopied(false);
+      setModalStep("reveal");
+      toast(
+        isActiveWorkspaceKey
+          ? "Active workspace key rotated — session updated"
+          : "Virtual key rotated — save the new secret",
+        "success"
+      );
+      await load(false);
+    } catch (err) {
+      const msg =
+        err instanceof ApiError && err.status === 403
+          ? "Member keys cannot manage API keys — connect with an owner key."
+          : err instanceof Error
+            ? err.message
+            : "Failed to rotate key";
+      setError(msg);
+      toast(msg, "error");
+    } finally {
+      setRotatingId(null);
+    }
+  };
+
   const activeCount = keys.filter((k) => k.revoked_at === null).length;
 
   return (
@@ -158,7 +251,7 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
           <h1 className="text-lg font-medium tracking-[-0.02em] text-zinc-900 dark:text-zinc-100">
             API Keys
           </h1>
-          <p className="mt-0.5 text-xs text-zinc-500">
+          <p className="mt-0.5 text-xs text-ink-muted">
             Virtual keys with per-key RPM and daily budget limits.
           </p>
         </div>
@@ -177,14 +270,16 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
           </motion.button>
           <motion.button
             type="button"
-            whileTap={isPrivate ? { scale: 0.97 } : undefined}
+            whileTap={isPrivate && !forbidden ? { scale: 0.97 } : undefined}
             data-tour="keys-create"
             onClick={openCreateModal}
-            disabled={!isPrivate}
+            disabled={!isPrivate || forbidden}
             title={
-              isPrivate
-                ? "Create a new virtual key"
-                : "Sandbox keys are read-only — create a Private Workspace from the sidebar to mint keys"
+              forbidden
+                ? "Member keys cannot create or manage virtual keys"
+                : isPrivate
+                  ? "Create a new virtual key"
+                  : "Sandbox keys are read-only — create a Private Workspace from the sidebar to mint keys"
             }
             className="btn-primary disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -226,10 +321,52 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
         </div>
       )}
 
-      {error && (
-        <div className="border-b border-rose-500/30 bg-rose-500/10 px-5 py-2.5 font-mono text-xs text-rose-600 dark:text-rose-400 lg:px-7">
-          {error}
+      {gatewayState === "waking" || (isColdStartError && gatewayState === "checking") ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/[0.08] px-5 py-2.5 font-mono text-xs text-amber-700 dark:text-amber-300 lg:px-7"
+        >
+          <span className="inline-flex items-center gap-2">
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+            <span>Waking up gateway (~50s)…</span>
+          </span>
+          <span className="text-[11px] text-amber-700/80 dark:text-amber-300/75">
+            Free-tier backend spins down when idle; retrying automatically.
+          </span>
         </div>
+      ) : forbidden ? (
+        <div
+          role="alert"
+          className="flex items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-5 py-2.5 font-mono text-xs text-amber-700 dark:text-amber-300 lg:px-7"
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span>{error}</span>
+        </div>
+      ) : (
+        (gatewayState === "offline" || (error && !isColdStartError)) && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 border-b border-rose-500/30 bg-rose-500/10 px-5 py-2.5 font-mono text-xs text-rose-600 dark:text-rose-400 lg:px-7"
+          >
+            <span>
+              {gatewayState === "offline"
+                ? `Gateway offline: ${statusError || "Gateway did not respond after 90s."}`
+                : error}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                if (gatewayState === "offline" || isColdStartError) onRetryGateway();
+                else void load(true);
+              }}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-rose-500/40 bg-canvas px-2.5 py-1 font-mono text-[11px] font-medium text-rose-600 transition-colors hover:bg-rose-500/10 dark:text-rose-300"
+            >
+              <RefreshCw className="h-3 w-3" />
+              Retry now
+            </button>
+          </div>
+        )
       )}
 
       {/* Clean API Keys Table */}
@@ -239,6 +376,9 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
             <tr className="border-b border-zinc-200 bg-zinc-50/60 dark:border-white/[0.08] dark:bg-white/[0.02]">
               <th className="px-3.5 py-2.5 pl-5 text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500 lg:pl-7">
                 Key Prefix
+              </th>
+              <th className="px-3.5 py-2.5 text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500">
+                Role
               </th>
               <th className="px-3.5 py-2.5 text-[11px] font-medium uppercase tracking-[0.06em] text-zinc-500">
                 Status
@@ -283,11 +423,15 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
               ))
             ) : keys.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-5 py-14 text-center">
+                <td colSpan={7} className="px-5 py-14 text-center">
                   <div className="mx-auto flex max-w-sm flex-col items-center gap-2">
                     <KeyRound className="h-5 w-5 text-ink-faint" />
-                    <p className="text-[13px] text-ink-muted">No virtual keys issued yet.</p>
-                    {isPrivate && (
+                    <p className="text-[13px] text-ink-muted">
+                      {forbidden
+                        ? "Member keys cannot list or manage API keys."
+                        : "No virtual keys issued yet."}
+                    </p>
+                    {isPrivate && !forbidden && (
                       <button
                         type="button"
                         onClick={openCreateModal}
@@ -307,6 +451,8 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
                 );
                 const confirming = confirmRevokeId === k.id;
                 const revoking = revokingId === k.id;
+                const rotating = rotatingId === k.id;
+                const roleLabel = k.role === "owner" ? "owner" : "member";
 
                 return (
                   <tr
@@ -324,6 +470,17 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
                           </span>
                         )}
                       </div>
+                    </td>
+                    <td className="px-3.5 py-3 text-[12px]">
+                      <span
+                        className={`inline-flex items-center rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-medium leading-none ring-1 ring-inset ${
+                          roleLabel === "owner"
+                            ? "bg-emerald-500/10 text-emerald-700 ring-emerald-500/25 dark:text-emerald-400"
+                            : "bg-zinc-500/10 text-ink-muted ring-zinc-500/20"
+                        }`}
+                      >
+                        {roleLabel}
+                      </span>
                     </td>
                     <td className="px-3.5 py-3 text-[13px]">
                       {active ? (
@@ -352,46 +509,64 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
                     </td>
                     <td className="px-3.5 py-3 pr-5 text-right text-[13px] lg:pr-7">
                       {active ? (
-                        isActiveWorkspaceKey ? (
-                          <button
-                            type="button"
-                            disabled
-                            title="Active workspace key — switch workspaces before revoking to avoid lockout"
-                            aria-label="Cannot revoke active workspace key"
-                            className="cursor-not-allowed rounded-md px-2.5 py-1 font-mono text-[11px] font-medium text-ink-faint opacity-60"
-                          >
-                            Revoke
-                          </button>
-                        ) : confirming ? (
-                          <div className="inline-flex items-center gap-1.5">
+                        <div className="inline-flex items-center justify-end gap-1">
+                          {isPrivate && !confirming && (
                             <button
                               type="button"
-                              disabled={revoking}
-                              onClick={() => setConfirmRevokeId(null)}
-                              className="rounded px-2 py-1 font-mono text-[11px] text-ink-muted transition-colors hover:bg-subtle hover:text-ink"
+                              disabled={rotating || revoking}
+                              onClick={() => void handleRotate(k, isActiveWorkspaceKey)}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-mono text-[11px] font-medium text-ink-muted transition-colors hover:bg-subtle hover:text-ink disabled:opacity-50"
                             >
-                              Cancel
+                              {rotating ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <RotateCw className="h-3 w-3" />
+                              )}
+                              Rotate
                             </button>
-                            <motion.button
+                          )}
+                          {isActiveWorkspaceKey ? (
+                            <button
                               type="button"
-                              whileTap={{ scale: 0.96 }}
-                              disabled={revoking}
-                              onClick={() => void handleRevoke(k.id)}
-                              className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2.5 py-1 font-mono text-[11px] font-medium text-white transition-colors hover:bg-rose-700 disabled:opacity-50"
+                              disabled
+                              title="Active workspace key — switch workspaces before revoking to avoid lockout"
+                              aria-label="Cannot revoke active workspace key"
+                              className="cursor-not-allowed rounded-md px-2.5 py-1 font-mono text-[11px] font-medium text-ink-faint opacity-60"
                             >
-                              {revoking && <Loader2 className="h-3 w-3 animate-spin" />}
-                              {revoking ? "Revoking…" : "Confirm"}
-                            </motion.button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmRevokeId(k.id)}
-                            className="rounded-md px-2.5 py-1 font-mono text-[11px] font-medium text-ink-muted transition-colors hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
-                          >
-                            Revoke
-                          </button>
-                        )
+                              Revoke
+                            </button>
+                          ) : confirming ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={revoking}
+                                onClick={() => setConfirmRevokeId(null)}
+                                className="rounded px-2 py-1 font-mono text-[11px] text-ink-muted transition-colors hover:bg-subtle hover:text-ink"
+                              >
+                                Cancel
+                              </button>
+                              <motion.button
+                                type="button"
+                                whileTap={{ scale: 0.96 }}
+                                disabled={revoking}
+                                onClick={() => void handleRevoke(k.id)}
+                                className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2.5 py-1 font-mono text-[11px] font-medium text-white transition-colors hover:bg-rose-700 disabled:opacity-50"
+                              >
+                                {revoking && <Loader2 className="h-3 w-3 animate-spin" />}
+                                {revoking ? "Revoking…" : "Confirm"}
+                              </motion.button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={rotating}
+                              onClick={() => setConfirmRevokeId(k.id)}
+                              className="rounded-md px-2.5 py-1 font-mono text-[11px] font-medium text-ink-muted transition-colors hover:bg-rose-500/10 hover:text-rose-600 disabled:opacity-50 dark:hover:text-rose-400"
+                            >
+                              Revoke
+                            </button>
+                          )}
+                        </div>
                       ) : (
                         <span className="font-mono text-[11px] text-ink-faint">
                           {formatDateTime(k.revoked_at)}
@@ -417,6 +592,7 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
           />
 
           <div
+            ref={modalRef}
             role="dialog"
             aria-modal="true"
             aria-labelledby="key-modal-title"
@@ -527,7 +703,7 @@ export function KeysPage({ onOpenGuide }: KeysPageProps) {
                   >
                     <div className="border-b border-hairline px-5 py-4">
                       <h2 id="key-modal-title" className="text-sm font-semibold text-ink">
-                        Save your secret key
+                        {revealTitle}
                       </h2>
                       <p className="mt-0.5 text-xs text-ink-muted">
                         This is the only time this key will be displayed.
