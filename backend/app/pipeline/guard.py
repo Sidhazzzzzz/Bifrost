@@ -12,11 +12,11 @@ from urllib.parse import urlparse
 import redis.asyncio as redis
 import structlog
 from fastapi import HTTPException, Request
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app.db.models import ApiKey, DailyUsage, Tenant, hash_api_key
+from app.db.models import ApiKey, DailyUsage, RequestLog, Tenant, hash_api_key
 from app.db.session import DEFAULT_DAILY_BUDGET_USD, SANDBOX_TENANT_ID
 
 MAX_BODY_SIZE_BYTES = 2 * 1024 * 1024
@@ -110,11 +110,13 @@ class AuthContext:
     daily_budget_usd: float
     is_sandbox: bool = False
     role: str = "member"
+    tenant_daily_budget_usd: float | None = None
 
 
 @dataclass(frozen=True)
 class ControlPlaneAuth:
     tenant_id: str
+    key_id: str | None = None
     is_admin: bool = False
     is_anonymous_sandbox: bool = False
     rpm_limit: int | None = None
@@ -280,11 +282,8 @@ async def authenticate_api_key(
         raise HTTPException(status_code=401, detail="API key has been revoked")
 
     tenant = await session.get(Tenant, api_key.tenant_id)
-    effective_budget = (
-        min(tenant.daily_budget_usd, api_key.daily_budget_usd)
-        if tenant is not None
-        else api_key.daily_budget_usd
-    )
+    tenant_budget = tenant.daily_budget_usd if tenant is not None else api_key.daily_budget_usd
+    effective_budget = min(tenant_budget, api_key.daily_budget_usd)
 
     return AuthContext(
         tenant_id=api_key.tenant_id,
@@ -293,6 +292,7 @@ async def authenticate_api_key(
         daily_budget_usd=effective_budget,
         is_sandbox=False,
         role=api_key.role,
+        tenant_daily_budget_usd=tenant_budget,
     )
 
 
@@ -326,6 +326,7 @@ async def resolve_control_plane_auth(
         )
         return ControlPlaneAuth(
             tenant_id=auth.tenant_id,
+            key_id=auth.key_id,
             is_admin=False,
             is_anonymous_sandbox=auth.is_sandbox,
             rpm_limit=auth.rpm_limit,
@@ -446,13 +447,35 @@ def _seconds_until_next_utc_day(current: datetime) -> int:
     return max(1, math.ceil((next_midnight - current).total_seconds()))
 
 
+async def get_daily_key_spent_usd(
+    session: AsyncSession,
+    tenant_id: str,
+    key_id: str,
+    date_str: str,
+) -> float:
+    """Sum persisted RequestLog spend for a single virtual API key on a UTC date."""
+    day_start = datetime.fromisoformat(date_str).replace(tzinfo=UTC)
+    day_end = day_start + timedelta(days=1)
+    total = (
+        await session.execute(
+            select(func.coalesce(func.sum(RequestLog.cost_actual_usd), 0.0)).where(
+                RequestLog.tenant_id == tenant_id,
+                RequestLog.key_id == key_id,
+                RequestLog.created_at >= day_start,
+                RequestLog.created_at < day_end,
+            )
+        )
+    ).scalar_one()
+    return float(total or 0.0)
+
+
 async def check_daily_budget(
     session: AsyncSession,
     auth: AuthContext,
     *,
     now: datetime | None = None,
 ) -> tuple[float, str]:
-    """Reject requests with 429 when tenant daily spend has reached the budget cap.
+    """Reject requests with 429 when tenant or per-key daily spend has reached the budget cap.
 
     Returns (db_spent_usd, snapshot_date) so Redis reservations seed the matching UTC day.
     """
@@ -462,14 +485,27 @@ async def check_daily_budget(
     if auth.is_sandbox:
         return 0.0, today
     usage = await session.get(DailyUsage, (auth.tenant_id, today))
-    spent = float(usage.cost_spent_usd) if usage is not None else 0.0
-    if spent >= auth.daily_budget_usd:
+    tenant_spent = float(usage.cost_spent_usd) if usage is not None else 0.0
+    tenant_cap = (
+        auth.tenant_daily_budget_usd
+        if auth.tenant_daily_budget_usd is not None
+        else auth.daily_budget_usd
+    )
+    if tenant_spent >= tenant_cap:
         raise HTTPException(
             status_code=429,
-            detail=f"Daily budget limit of ${auth.daily_budget_usd:.2f} USD exceeded",
+            detail=f"Daily budget limit of ${tenant_cap:.2f} USD exceeded",
             headers={"Retry-After": str(_seconds_until_next_utc_day(current))},
         )
-    return spent, today
+    if auth.key_id:
+        key_spent = await get_daily_key_spent_usd(session, auth.tenant_id, auth.key_id, today)
+        if key_spent >= auth.daily_budget_usd:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Daily key budget limit of ${auth.daily_budget_usd:.2f} USD exceeded",
+                headers={"Retry-After": str(_seconds_until_next_utc_day(current))},
+            )
+    return tenant_spent, today
 
 
 async def reserve_daily_budget(
@@ -478,6 +514,7 @@ async def reserve_daily_budget(
     estimated_cost_usd: float,
     *,
     db_spent_usd: float = 0.0,
+    key_db_spent_usd: float = 0.0,
     snapshot_date: str | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     now: datetime | None = None,
@@ -492,29 +529,46 @@ async def reserve_daily_budget(
     current = now or datetime.now(UTC)
     today = current.date().isoformat()
     seed_spent = db_spent_usd
+    seed_key_spent = key_db_spent_usd
+    tenant_cap = (
+        auth.tenant_daily_budget_usd
+        if auth.tenant_daily_budget_usd is not None
+        else auth.daily_budget_usd
+    )
     if snapshot_date is not None and snapshot_date != today:
         if session_factory is not None:
             async with session_factory() as session:
                 usage = await session.get(DailyUsage, (auth.tenant_id, today))
                 seed_spent = float(usage.cost_spent_usd) if usage is not None else 0.0
+                if auth.key_id:
+                    seed_key_spent = await get_daily_key_spent_usd(
+                        session, auth.tenant_id, auth.key_id, today
+                    )
         else:
             seed_spent = 0.0
-        if seed_spent >= auth.daily_budget_usd:
+            seed_key_spent = 0.0
+        if seed_spent >= tenant_cap:
             raise HTTPException(
                 status_code=429,
-                detail=f"Daily budget limit of ${auth.daily_budget_usd:.2f} USD exceeded",
+                detail=f"Daily budget limit of ${tenant_cap:.2f} USD exceeded",
+                headers={"Retry-After": str(_seconds_until_next_utc_day(current))},
+            )
+        if auth.key_id and seed_key_spent >= auth.daily_budget_usd:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Daily key budget limit of ${auth.daily_budget_usd:.2f} USD exceeded",
                 headers={"Retry-After": str(_seconds_until_next_utc_day(current))},
             )
 
-    key = f"bf:budget:{auth.tenant_id}:{today}"
+    tenant_key = f"bf:budget:{auth.tenant_id}:{today}"
     try:
         res = await redis_client.eval(
             _RESERVE_BUDGET_LUA,
             1,
-            key,
+            tenant_key,
             f"{seed_spent:.8f}",
             f"{estimated_cost_usd:.8f}",
-            f"{auth.daily_budget_usd:.8f}",
+            f"{tenant_cap:.8f}",
             BUDGET_TTL_SECONDS,
         )
         allowed = int(res[0])
@@ -525,9 +579,49 @@ async def reserve_daily_budget(
     if allowed == 0:
         raise HTTPException(
             status_code=429,
-            detail=f"Daily budget limit of ${auth.daily_budget_usd:.2f} USD exceeded",
+            detail=f"Daily budget limit of ${tenant_cap:.2f} USD exceeded",
             headers={"Retry-After": str(_seconds_until_next_utc_day(current))},
         )
+
+    if auth.key_id:
+        key_bucket = f"bf:budget:key:{auth.key_id}:{today}"
+        try:
+            key_res = await redis_client.eval(
+                _RESERVE_BUDGET_LUA,
+                1,
+                key_bucket,
+                f"{seed_key_spent:.8f}",
+                f"{estimated_cost_usd:.8f}",
+                f"{auth.daily_budget_usd:.8f}",
+                BUDGET_TTL_SECONDS,
+            )
+            key_allowed = int(key_res[0])
+        except Exception as exc:
+            logger.warning(
+                "budget_key_reserve_fail_open",
+                tenant_id=auth.tenant_id,
+                key_id=auth.key_id,
+                error=str(exc),
+            )
+            return today, estimated_cost_usd
+        if key_allowed == 0:
+            # Roll back tenant reservation when per-key cap rejects the request.
+            try:
+                await redis_client.eval(
+                    _RECONCILE_BUDGET_LUA,
+                    1,
+                    tenant_key,
+                    f"{-estimated_cost_usd:.8f}",
+                    BUDGET_TTL_SECONDS,
+                )
+            except Exception as exc:
+                logger.warning("budget_rollback_failed", tenant_id=auth.tenant_id, error=str(exc))
+            raise HTTPException(
+                status_code=429,
+                detail=f"Daily key budget limit of ${auth.daily_budget_usd:.2f} USD exceeded",
+                headers={"Retry-After": str(_seconds_until_next_utc_day(current))},
+            )
+
     return today, estimated_cost_usd
 
 
@@ -537,6 +631,8 @@ async def reconcile_daily_budget(
     date_str: str,
     reserved_usd: float,
     actual_usd: float,
+    *,
+    key_id: str | None = None,
 ) -> None:
     """Reconcile Redis budget reservation with (actual - reserved); fail open on error."""
     if redis_client is None or not date_str:
@@ -544,17 +640,34 @@ async def reconcile_daily_budget(
     delta = round(actual_usd - reserved_usd, 8)
     if delta == 0.0:
         return
-    key = f"bf:budget:{tenant_id}:{date_str}"
+    tenant_key = f"bf:budget:{tenant_id}:{date_str}"
     try:
         await redis_client.eval(
             _RECONCILE_BUDGET_LUA,
             1,
-            key,
+            tenant_key,
             f"{delta:.8f}",
             BUDGET_TTL_SECONDS,
         )
     except Exception as exc:
         logger.warning("budget_reconcile_failed", tenant_id=tenant_id, error=str(exc))
+    if key_id:
+        key_bucket = f"bf:budget:key:{key_id}:{date_str}"
+        try:
+            await redis_client.eval(
+                _RECONCILE_BUDGET_LUA,
+                1,
+                key_bucket,
+                f"{delta:.8f}",
+                BUDGET_TTL_SECONDS,
+            )
+        except Exception as exc:
+            logger.warning(
+                "budget_key_reconcile_failed",
+                tenant_id=tenant_id,
+                key_id=key_id,
+                error=str(exc),
+            )
 
 
 def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:

@@ -257,7 +257,7 @@ async def test_sandbox_streaming_sse_and_daily_usage_increment(proxy_env: tuple)
     text_out = "".join(
         c["choices"][0]["delta"].get("content", "") for c in chunks if c.get("choices")
     )
-    assert "Bifrost Sandbox sandbox-fast" in text_out
+    assert "[Bifrost Sandbox] [sandbox-fast" in text_out
     assert any(c.get("usage") for c in chunks)
 
     async with session_factory() as session:
@@ -819,15 +819,15 @@ async def test_live_byok_anthropic_without_upstream_url_rejected_400(proxy_env: 
     )
 
 
-async def test_sandbox_stream_disconnect_settles_reservation(proxy_env: tuple) -> None:
+async def test_live_stream_disconnect_settles_reservation(proxy_env: tuple) -> None:
     app, client, session_factory = proxy_env
     raw_key, key_prefix, key_hash = generate_virtual_key()
     async with session_factory() as session:
-        session.add(Tenant(id="ws-sandbox-stream", name="WS Sandbox Stream"))
+        session.add(Tenant(id="ws-live-stream", name="WS Live Stream"))
         await session.flush()
         session.add(
             ApiKey(
-                tenant_id="ws-sandbox-stream",
+                tenant_id="ws-live-stream",
                 key_prefix=key_prefix,
                 key_hash=key_hash,
                 rpm_limit=60,
@@ -836,9 +836,20 @@ async def test_sandbox_stream_disconnect_settles_reservation(proxy_env: tuple) -
         )
         await session.commit()
 
-    async def _aborted_sandbox_stream(*args: object, **kwargs: object) -> AsyncIterator[bytes]:
-        yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
-        raise httpx.ReadError("simulated disconnect")
+    class _AbortedLiveStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+            raise httpx.ReadError("simulated disconnect")
+
+    app.state.http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_AbortedLiveStream(),
+            )
+        )
+    )
 
     reconcile_mock = AsyncMock()
     with (
@@ -847,13 +858,15 @@ async def test_sandbox_stream_disconnect_settles_reservation(proxy_env: tuple) -
             new=AsyncMock(return_value=("2026-12-29", 0.25)),
         ),
         patch("app.routes.proxy.reconcile_daily_budget", new=reconcile_mock),
-        patch("app.routes.proxy.stream_sandbox_completion", new=_aborted_sandbox_stream),
     ):
         with pytest.raises(httpx.ReadError):
             async with client.stream(
                 "POST",
                 "/v1/chat/completions",
-                headers={"Authorization": f"Bearer {raw_key}"},
+                headers={
+                    "Authorization": f"Bearer {raw_key}",
+                    "X-Provider-Key": "sk-live-test-key",
+                },
                 json={
                     "model": "gpt-4o",
                     "messages": [{"role": "user", "content": "Explain TCP briefly."}],
@@ -864,5 +877,5 @@ async def test_sandbox_stream_disconnect_settles_reservation(proxy_env: tuple) -
                 async for _ in resp.aiter_bytes():
                     pass
     assert reconcile_mock.await_count == 1
-    assert reconcile_mock.await_args.args[1:4] == ("ws-sandbox-stream", "2026-12-29", 0.25)
+    assert reconcile_mock.await_args.args[1:4] == ("ws-live-stream", "2026-12-29", 0.25)
     assert 0.0 < reconcile_mock.await_args.args[4] < 0.25

@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from app.db.models import ApiKey, Tenant, generate_virtual_key
 from app.db.session import SANDBOX_TENANT_ID
@@ -128,12 +128,23 @@ async def list_keys(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> list[dict[str, Any]]:
+    cfg = request.app.state.settings
     async with _session_factory(request)() as session:
-        tenant_id = await resolve_control_plane_tenant(request, authorization, session)
+        cp_auth = await resolve_control_plane_auth(request, authorization, session)
+        allow_anon_sandbox = (
+            cfg.SANDBOX_MODE
+            and cp_auth.is_anonymous_sandbox
+            and cp_auth.tenant_id == SANDBOX_TENANT_ID
+        )
+        if not (cp_auth.is_admin or cp_auth.role == "owner" or allow_anon_sandbox):
+            raise HTTPException(
+                status_code=403,
+                detail="Only owner or admin keys can list virtual keys.",
+            )
         rows = (
             await session.execute(
                 select(ApiKey)
-                .where(ApiKey.tenant_id == tenant_id)
+                .where(ApiKey.tenant_id == cp_auth.tenant_id)
                 .order_by(ApiKey.created_at.desc())
             )
         ).scalars().all()
@@ -220,6 +231,22 @@ async def rotate_key(
             raise HTTPException(status_code=404, detail="API key not found")
         if old_key.revoked_at is not None:
             raise HTTPException(status_code=400, detail="Cannot rotate a revoked API key.")
+        now = datetime.now(UTC)
+        revoke_result = await session.execute(
+            update(ApiKey)
+            .where(
+                ApiKey.id == key_id,
+                ApiKey.tenant_id == tenant_id,
+                ApiKey.revoked_at.is_(None),
+            )
+            .values(revoked_at=now)
+        )
+        if revoke_result.rowcount != 1:
+            await session.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="API key was concurrently rotated or revoked.",
+            )
         raw_key, key_prefix, key_hash = generate_virtual_key()
         new_key = ApiKey(
             tenant_id=tenant_id,
@@ -229,7 +256,6 @@ async def rotate_key(
             rpm_limit=old_key.rpm_limit,
             daily_budget_usd=old_key.daily_budget_usd,
         )
-        old_key.revoked_at = datetime.now(UTC)
         session.add(new_key)
         await session.commit()
         await session.refresh(new_key)

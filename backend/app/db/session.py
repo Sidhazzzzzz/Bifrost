@@ -78,10 +78,29 @@ def _migrate_api_keys_role(sync_conn: object) -> None:
     )
 
 
+def _migrate_request_logs_key_id(sync_conn: object) -> None:
+    inspector = inspect(sync_conn)  # type: ignore[arg-type]
+    if not inspector.has_table("request_logs"):
+        return
+    cols = {col["name"] for col in inspector.get_columns("request_logs")}
+    if "key_id" in cols:
+        return
+    sync_conn.execute(  # type: ignore[attr-defined]
+        text("ALTER TABLE request_logs ADD COLUMN key_id VARCHAR(64)")
+    )
+    sync_conn.execute(  # type: ignore[attr-defined]
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_request_logs_key_id "
+            "ON request_logs (key_id)"
+        )
+    )
+
+
 async def init_db(engine: AsyncEngine, *, sandbox_mode: bool = False) -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_migrate_api_keys_role)
+        await conn.run_sync(_migrate_request_logs_key_id)
 
     if sandbox_mode:
         session_factory = create_session_factory(engine)

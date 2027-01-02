@@ -25,6 +25,7 @@ class TelemetryRecord:
     provider: str
     model_requested: str
     model_served: str
+    key_id: str | None = None
     cache_status: str = "MISS"
     profile: str = "default"
     escalated: bool = False
@@ -103,6 +104,7 @@ async def persist_request_telemetry(
                 RequestLog(
                     trace_id=record.trace_id,
                     tenant_id=record.tenant_id,
+                    key_id=record.key_id,
                     created_at=now,
                     profile=record.profile,
                     cache_status=record.cache_status,

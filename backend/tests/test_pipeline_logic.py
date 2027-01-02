@@ -151,7 +151,7 @@ async def test_halting_proof_never_matches_hi_standalone_or_turn_2(
         assert r_hi.headers["X-Bifrost-Model-Served"] == "gpt-4o-mini"
         hi_reply = r_hi.json()["choices"][0]["message"]["content"]
         assert "diagonalization" not in hi_reply.lower()
-        assert "[Bifrost Sandbox gpt-4o-mini" in hi_reply
+        assert "[Bifrost Sandbox] [gpt-4o-mini" in hi_reply
 
         # Turn 2 "hi" following the Halting Problem proof must NEVER hit L2 cache.
         r_turn2 = await client.post(
@@ -171,7 +171,7 @@ async def test_halting_proof_never_matches_hi_standalone_or_turn_2(
         assert r_turn2.headers["X-Bifrost-Model-Served"] == "gpt-4o-mini"
         turn2_reply = r_turn2.json()["choices"][0]["message"]["content"]
         assert "diagonalization" not in turn2_reply.lower()
-        assert "[Bifrost Sandbox gpt-4o-mini" in turn2_reply
+        assert "[Bifrost Sandbox] [gpt-4o-mini" in turn2_reply
 
 
 async def test_unrelated_prompts_no_false_l2_collision_and_strict_thresholds(
@@ -537,7 +537,7 @@ def test_sandbox_responder_no_false_redaction_or_unrelated_canned_reply() -> Non
         "gpt-4o-mini",
     )
     assert "diagonalization" not in reply_halting.lower()
-    assert "[Bifrost Sandbox gpt-4o-mini" in reply_halting
+    assert "[Bifrost Sandbox] [gpt-4o-mini" in reply_halting
 
     # Webhook question without actual redactions must not falsely claim secrets were redacted.
     reply_webhook = generate_sandbox_reply(
@@ -550,4 +550,4 @@ def test_sandbox_responder_no_false_redaction_or_unrelated_canned_reply() -> Non
     # Greeting acknowledges the actual prompt instead of returning an unrelated fixture.
     reply_hi = generate_sandbox_reply([{"role": "user", "content": "hi"}], "gpt-4o-mini")
     assert '"hi"' in reply_hi
-    assert "[Bifrost Sandbox gpt-4o-mini" in reply_hi
+    assert "[Bifrost Sandbox] [gpt-4o-mini" in reply_hi

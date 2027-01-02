@@ -23,6 +23,8 @@ _API_KEY_RE = re.compile(
     r"sk-ant-[A-Za-z0-9_-]{20,256}"
     r"|sk-or-v1-[0-9a-f]{64}"
     r"|sk-[A-Za-z0-9_-]{20,256}"
+    r"|(?:sk|rk)_live_[A-Za-z0-9]{10,256}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,256}"
     r"|AIza[0-9A-Za-z_-]{35}"
     r"|gsk_[A-Za-z0-9]{40,256}"
     r"|ghp_[A-Za-z0-9]{36}"
@@ -32,6 +34,7 @@ _API_KEY_RE = re.compile(
     r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
     r")\b"
 )
+_URL_USERINFO_RE = re.compile(r"(https?://[^/\s:@]+:)([^/\s@]+)(@)")
 _EMAIL_RE = re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@"
     r"[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}(?![A-Za-z0-9-]|\.[A-Za-z0-9])"
@@ -39,10 +42,15 @@ _EMAIL_RE = re.compile(
 _CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
 _PHONE_RE = re.compile(
     r"(?<!\w)(?:"
-    r"\+[1-9]\d{9,14}"
+    r"\+91[\s.-]?[6-9]\d{9}"
+    r"|\+[1-9]\d{9,14}"
     r"|(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}"
     r"|\+\d{1,3}[\s.-]?\d{5}[\s.-]\d{5}"
     r")(?!\w)"
+)
+_INDIAN_CONTEXT_PHONE_RE = re.compile(
+    r"(?i)(?:phone|mobile|cell|tel|contact|call|whatsapp|number|reach)\b"
+    r"[^0-9\n]{0,24}(?<!\d)([6-9]\d{9})(?!\d)"
 )
 _SECRET_ASSIGN_RE = re.compile(
     r"(?i)\b(?:api[_-]?key|secret[_-]?key|aws_secret_access_key|access[_-]?token|"
@@ -50,8 +58,13 @@ _SECRET_ASSIGN_RE = re.compile(
     r"[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9/+=_-]{20,256})[\"']?"
 )
 _PASSWORD_ASSIGN_RE = re.compile(
-    r"""(?i)\b(?:password|passwd)["']?\s*(?:=(?!=)|:)\s*"""
+    r"""(?i)\b(?:[a-z0-9_]*password|passwd|pwd)["']?\s*(?:=(?!=)|:)\s*"""
     r"""(?:"([^"\n]{1,256})"|'([^'\n]{1,256})')"""
+)
+_UNQUOTED_PASSWORD_RE = re.compile(
+    r"""(?i)\b(?:[a-z0-9_]*password|passwd|pwd)=(?!=)"""
+    r"""(?!os\.|process\.|request\.|\$|getenv|None\b|null\b|undefined\b|true\b|false\b)"""
+    r"""([^\s,;#"')\]\}]{6,256})"""
 )
 _ENV_PASSWORD_RE = re.compile(
     r"""(?m)^[ \t]*(?:export[ \t]+)?[A-Z0-9_]*PASSWORD="""
@@ -184,6 +197,27 @@ def redact_text(text: str) -> RedactionResult:
         full = match.group(0)
         return f"{full[: start - base]}{REDACTED_PASSWORD}{full[end - base :]}"
 
+    def _sub_group1(
+        pattern: re.Pattern[str], placeholder: str, tag: str, source: str
+    ) -> str:
+        def _repl(match: re.Match[str]) -> str:
+            secret = match.group(1)
+            if "REDACTED_" in secret:
+                return match.group(0)
+            _record(tag)
+            start, end = match.span(1)
+            base = match.start(0)
+            full = match.group(0)
+            return f"{full[: start - base]}{placeholder}{full[end - base :]}"
+
+        return pattern.sub(_repl, source)
+
+    def _sub_url_userinfo(match: re.Match[str]) -> str:
+        if "REDACTED_" in match.group(2):
+            return match.group(0)
+        _record("PASSWORD")
+        return f"{match.group(1)}{REDACTED_PASSWORD}{match.group(3)}"
+
     def _sub_high_entropy(source: str) -> str:
         def _repl(match: re.Match[str]) -> str:
             token = match.group(0)
@@ -214,12 +248,16 @@ def redact_text(text: str) -> RedactionResult:
     result = _sub_pem(text)
     result = _sub_fixed(_JWT_RE, REDACTED_JWT, "JWT", result)
     result = _sub_fixed(_API_KEY_RE, REDACTED_API_KEY, "API_KEY", result)
+    if "://" in result and "@" in result:
+        result = _URL_USERINFO_RE.sub(_sub_url_userinfo, result)
     if "@" in result:
         result = _sub_fixed(_EMAIL_RE, REDACTED_EMAIL, "EMAIL", result)
     result = _CARD_CANDIDATE_RE.sub(_sub_card, result)
     result = _sub_fixed(_PHONE_RE, REDACTED_PHONE, "PHONE", result)
+    result = _sub_group1(_INDIAN_CONTEXT_PHONE_RE, REDACTED_PHONE, "PHONE", result)
     result = _SECRET_ASSIGN_RE.sub(_sub_secret_assign, result)
     result = _PASSWORD_ASSIGN_RE.sub(_sub_password_assign, result)
+    result = _sub_group1(_UNQUOTED_PASSWORD_RE, REDACTED_PASSWORD, "PASSWORD", result)
     result = _ENV_PASSWORD_RE.sub(_sub_env_password, result)
     result = _sub_high_entropy(result)
 

@@ -236,8 +236,8 @@ def _collapse_whitespace(text: str) -> str:
 def _compress_text(text: str, *, role: str, profile: str, orig_tokens: int) -> str:
     if not text:
         return text
-    # Never mutate system prompts across any profile.
-    if role == "system":
+    # Never mutate system or developer prompts across any profile.
+    if role in {"system", "developer"}:
         return text
     if len(text.strip()) < MIN_COMPRESS_CHARS or orig_tokens < MIN_COMPRESS_TOKENS:
         return text
@@ -253,15 +253,10 @@ def _compress_text(text: str, *, role: str, profile: str, orig_tokens: int) -> s
     for pattern, replacement in _PHRASE_REWRITES:
         work = pattern.sub(replacement, work)
 
-    # Pass 3: Low-information filler words in long user turns (>120 tokens).
-    if role == "user" and orig_tokens > LONG_USER_TOKEN_THRESHOLD and profile in {
-        "balanced",
-        "eco",
-        "aggressive",
-    }:
+    # Pass 3: Lossy filler-word pruning strictly in aggressive profile.
+    if role == "user" and orig_tokens > LONG_USER_TOKEN_THRESHOLD and profile == "aggressive":
         work = _FILLER_RE.sub("", work)
-        if profile == "aggressive":
-            work = _AGGRESSIVE_FILLER_RE.sub("", work)
+        work = _AGGRESSIVE_FILLER_RE.sub("", work)
 
     # Re-collapse whitespace introduced by removals, then restore protected segments verbatim.
     work = _collapse_whitespace(work)
@@ -273,7 +268,8 @@ def _dedupe_old_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Remove repeated non-system turns older than ACTIVE_WINDOW_TURNS, keeping latest copy."""
     if _has_tool_activity(messages):
         return messages
-    non_system_indices = [idx for idx, m in enumerate(messages) if m.get("role") != "system"]
+    protected = {"system", "developer"}
+    non_system_indices = [idx for idx, m in enumerate(messages) if m.get("role") not in protected]
     if len(non_system_indices) <= ACTIVE_WINDOW_TURNS:
         return messages
 
@@ -283,7 +279,7 @@ def _dedupe_old_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     for idx in range(len(messages) - 1, -1, -1):
         msg = messages[idx]
-        if msg.get("role") == "system":
+        if msg.get("role") in protected:
             continue
         content = msg.get("content")
         if not isinstance(content, str):
@@ -330,7 +326,7 @@ def compress_messages(
     tokens_in_orig = count_messages_tokens(orig_list, model)
     orig_preview = _preview_text(orig_list)
 
-    deduped = _dedupe_old_turns(orig_list)
+    deduped = _dedupe_old_turns(orig_list) if norm_profile == "aggressive" else orig_list
     compressed_list: list[dict[str, Any]] = []
     changed = len(deduped) != len(orig_list)
     token_cache: dict[str, int] = {}

@@ -235,6 +235,12 @@ async def list_requests(
         tenant_id = cp_auth.tenant_id
         hide_previews = tenant_id == SANDBOX_TENANT_ID and cp_auth.is_anonymous_sandbox
         conditions = [RequestLog.tenant_id == tenant_id]
+        if (
+            cp_auth.role == "member"
+            and not cp_auth.is_admin
+            and not cp_auth.is_anonymous_sandbox
+        ):
+            conditions.append(RequestLog.key_id == cp_auth.key_id)
         if cache_status is not None:
             conditions.append(RequestLog.cache_status == cache_status)
         if model_served is not None:
@@ -287,13 +293,18 @@ async def get_request_detail(
         cp_auth = await resolve_control_plane_auth(request, authorization, session)
         tenant_id = cp_auth.tenant_id
         hide_previews = tenant_id == SANDBOX_TENANT_ID and cp_auth.is_anonymous_sandbox
+        conditions = [
+            RequestLog.trace_id == trace_id,
+            RequestLog.tenant_id == tenant_id,
+        ]
+        if (
+            cp_auth.role == "member"
+            and not cp_auth.is_admin
+            and not cp_auth.is_anonymous_sandbox
+        ):
+            conditions.append(RequestLog.key_id == cp_auth.key_id)
         row = (
-            await session.execute(
-                select(RequestLog).where(
-                    RequestLog.trace_id == trace_id,
-                    RequestLog.tenant_id == tenant_id,
-                )
-            )
+            await session.execute(select(RequestLog).where(*conditions))
         ).scalar_one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="Trace not found")

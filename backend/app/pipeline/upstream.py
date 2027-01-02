@@ -21,6 +21,8 @@ DEFAULT_FAILURE_THRESHOLD = 5
 DEFAULT_COOLDOWN_SECONDS = 30.0
 SANDBOX_INTER_TOKEN_DELAY_S = 0.015
 MAX_CUSTOM_BREAKERS = 256
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+STREAM_DEADLINE_SECONDS = 120.0
 
 logger = structlog.get_logger("bifrost.upstream")
 
@@ -316,7 +318,9 @@ class StreamMetrics:
     ttft_ms: float = 0.0
     completed: bool = False
     saw_error: bool = False
+    cacheable: bool = True
     _saw_token: bool = False
+    _buffered_bytes: int = 0
     _finish_set: set[str] = field(default_factory=set)
     _output_chunks: list[str] = field(default_factory=list)
 
@@ -343,19 +347,23 @@ def _extract_last_user_prompt(messages: Sequence[dict[str, Any]]) -> str:
 def generate_sandbox_reply(messages: Sequence[dict[str, Any]], model: str) -> str:
     prompt = _extract_last_user_prompt(messages)
     low = prompt.lower()
-    norm = low.strip("?.! ")
+    norm = " ".join(low.strip("?.! ").split())
 
-    if (
-        norm in {"capital of japan", "japan's capital"}
-        or "what is the capital of japan" in low
-        or "japan's capital city" in low
-    ):
-        return "Tokyo is the capital of Japan."
-    if "halting problem" in low and any(
-        kw in low for kw in ("prove", "proof", "undecidable", "diagonalization", "outline")
-    ):
+    if norm in {
+        "what is the capital of japan",
+        "capital of japan",
+        "japan's capital",
+    }:
+        return "[Bifrost Sandbox] Tokyo is the capital of Japan."
+    if norm in {
+        "prove the halting problem is undecidable",
+        "outline a proof that the halting problem is undecidable",
+        "prove rigorously that the halting problem is undecidable using diagonalization, "
+        "then design a bounded static-analysis approximation for a distributed task scheduler "
+        "and analyze its false-positive trade-offs",
+    }:
         return (
-            "Proof outline (diagonalization):\n"
+            "[Bifrost Sandbox] Proof outline (diagonalization):\n"
             "- Assume a total decider `H(P, x)` returns `true` iff `P` halts on input `x`.\n"
             "- Define `D(P)`: run `H(P, P)`; loop forever if `true`, otherwise halt.\n"
             "- Evaluate `D(D)`: `H(D, D) == true` forces looping; `false` forces halting.\n"
@@ -364,10 +372,14 @@ def generate_sandbox_reply(messages: Sequence[dict[str, Any]], model: str) -> st
             "to a finite DAG. This preserves soundness (no missed non-termination) at the cost "
             "of false positives, rejecting some valid dynamic workflows."
         )
-    if "tcp" in low and "udp" in low and any(
-        kw in low for kw in ("difference", "differences", "compare", "vs", "versus")
-    ):
+    if norm in {
+        "compare tcp and udp",
+        "what is the difference between tcp and udp",
+        "difference between tcp and udp",
+        "tcp vs udp",
+    }:
         return (
+            "[Bifrost Sandbox]\n"
             "- **Connection state:** TCP is connection-oriented (3-way handshake); "
             "UDP is connectionless.\n"
             "- **Ordering & delivery:** TCP guarantees ordered delivery with retransmits; "
@@ -377,12 +389,16 @@ def generate_sandbox_reply(messages: Sequence[dict[str, Any]], model: str) -> st
             "- **Latency & use cases:** TCP favors reliability (HTTP, SQL, SSH); "
             "UDP favors low latency (DNS, voice/video, gaming)."
         )
-    if "webhook failed" in low:
+    if norm in {
+        "my webhook failed with http 500 on staging",
+        "debug why my webhook failed",
+        "webhook failed",
+    }:
         prefix = (
-            "Bifrost redacted detected PII and secret tokens before dispatch, "
+            "[Bifrost Sandbox] Bifrost redacted detected PII and secret tokens before dispatch, "
             "so no raw secrets left the gateway.\n\n"
             if "[REDACTED_" in prompt
-            else ""
+            else "[Bifrost Sandbox] "
         )
         return (
             f"{prefix}Webhook debugging checklist:\n"
@@ -398,11 +414,11 @@ def generate_sandbox_reply(messages: Sequence[dict[str, Any]], model: str) -> st
     hint = "Add a key in Settings → BYOK Live Mode to proxy real LLM responses."
     if snippet:
         return (
-            f"[Bifrost Sandbox {model} #{digest}] Processed your request: "
+            f"[Bifrost Sandbox] [{model} #{digest}] Processed your request: "
             f'"{snippet}". No external LLM API was called. {hint}'
         )
     return (
-        f"[Bifrost Sandbox {model} #{digest}] Ready. "
+        f"[Bifrost Sandbox] [{model} #{digest}] Ready. "
         f"Send a message to test routing, streaming, and telemetry at zero API spend. {hint}"
     )
 
@@ -516,6 +532,33 @@ async def stream_sandbox_completion(
     yield b"data: [DONE]\n\n"
 
 
+async def _read_bounded_bytes(
+    response: httpx.Response, *, max_bytes: int = MAX_RESPONSE_BYTES
+) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.aiter_bytes():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"Upstream response exceeds {max_bytes} bytes limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _buffer_output_piece(metrics: StreamMetrics, piece: str) -> None:
+    if not piece or not metrics.cacheable or metrics.saw_error:
+        return
+    piece_bytes = len(piece.encode("utf-8", errors="ignore"))
+    if metrics._buffered_bytes + piece_bytes > MAX_RESPONSE_BYTES:
+        metrics.cacheable = False
+        metrics._output_chunks.clear()
+        return
+    metrics._buffered_bytes += piece_bytes
+    metrics._output_chunks.append(piece)
+
+
 async def execute_live_json(
     client: httpx.AsyncClient,
     breaker: CircuitBreaker,
@@ -534,7 +577,10 @@ async def execute_live_json(
             stream=False,
             pinned_ip=pinned_ip,
         )
-        response = await client.send(request)
+        response = await client.send(request, stream=True)
+    except httpx.PoolTimeout as exc:
+        breaker.release_probe_nowait()
+        raise UpstreamError(503, "Upstream connection pool exhausted") from exc
     except httpx.TimeoutException as exc:
         await breaker.record_failure()
         raise UpstreamError(504, "Upstream provider timed out") from exc
@@ -545,13 +591,36 @@ async def execute_live_json(
         breaker.release_probe_nowait()
         raise
 
-    if response.status_code >= 500:
-        await breaker.record_failure()
-        raise UpstreamError(response.status_code, f"Upstream error ({response.status_code})")
-
-    await breaker.record_success()
     try:
-        data = response.json()
+        if response.status_code >= 500:
+            await breaker.record_failure()
+            raise UpstreamError(response.status_code, f"Upstream error ({response.status_code})")
+
+        raw_body = await _read_bounded_bytes(response)
+    except UpstreamError:
+        raise
+    except ValueError as exc:
+        breaker.release_probe_nowait()
+        raise UpstreamError(502, str(exc)) from exc
+    except httpx.TimeoutException as exc:
+        await breaker.record_failure()
+        raise UpstreamError(504, "Upstream provider timed out") from exc
+    except httpx.TransportError as exc:
+        await breaker.record_failure()
+        raise UpstreamError(502, "Upstream provider connection error") from exc
+    except BaseException:
+        breaker.release_probe_nowait()
+        raise
+    finally:
+        await response.aclose()
+
+    # Do not trip or reset the breaker on 4xx? Actually 4xx proves upstream is reachable.
+    if response.status_code < 400:
+        await breaker.record_success()
+    else:
+        breaker.release_probe_nowait()
+    try:
+        data = json.loads(raw_body)
     except ValueError as exc:
         raise UpstreamError(502, "Upstream returned invalid JSON") from exc
     return response.status_code, data
@@ -596,7 +665,24 @@ def _update_metrics_from_sse_line(
                     if not metrics._saw_token:
                         metrics._saw_token = True
                         metrics.ttft_ms = (time.perf_counter() - request_start) * 1000
-                    metrics._output_chunks.append(content)
+                    _buffer_output_piece(metrics, content)
+                tool_calls = delta.get("tool_calls")
+                if isinstance(tool_calls, list):
+                    for tc in tool_calls:
+                        if not isinstance(tc, dict):
+                            continue
+                        fn = tc.get("function")
+                        if not isinstance(fn, dict):
+                            continue
+                        for field_name in ("name", "arguments"):
+                            val = fn.get(field_name)
+                            if isinstance(val, str) and val:
+                                if not metrics._saw_token:
+                                    metrics._saw_token = True
+                                    metrics.ttft_ms = (
+                                        time.perf_counter() - request_start
+                                    ) * 1000
+                                _buffer_output_piece(metrics, val)
             reason = choice.get("finish_reason")
             if isinstance(reason, str) and reason:
                 metrics._finish_set.add(reason)
@@ -625,18 +711,29 @@ async def open_live_stream(
     pinned_ip: str | None,
     metrics: StreamMetrics,
     request_start: float,
+    stream_deadline_s: float = STREAM_DEADLINE_SECONDS,
 ) -> tuple[int, AsyncIterator[bytes] | dict[str, Any]]:
     """Open a streaming upstream request with zero-buffer SSE pass-through."""
+    stream_payload = dict(payload)
+    stream_opts = stream_payload.get("stream_options")
+    if isinstance(stream_opts, dict):
+        stream_payload["stream_options"] = {**stream_opts, "include_usage": True}
+    else:
+        stream_payload["stream_options"] = {"include_usage": True}
+
     try:
         request = _build_live_request(
             client,
-            payload=payload,
+            payload=stream_payload,
             api_key=api_key,
             target_url=target_url,
             stream=True,
             pinned_ip=pinned_ip,
         )
         response = await client.send(request, stream=True)
+    except httpx.PoolTimeout as exc:
+        breaker.release_probe_nowait()
+        raise UpstreamError(503, "Upstream connection pool exhausted") from exc
     except httpx.TimeoutException as exc:
         await breaker.record_failure()
         raise UpstreamError(504, "Upstream provider timed out") from exc
@@ -648,15 +745,21 @@ async def open_live_stream(
         raise
 
     if response.status_code >= 500:
-        await response.aread()
+        try:
+            await _read_bounded_bytes(response)
+        except Exception:
+            pass
         await response.aclose()
         await breaker.record_failure()
         raise UpstreamError(response.status_code, f"Upstream error ({response.status_code})")
 
     if response.status_code >= 400:
-        raw_body = await response.aread()
+        try:
+            raw_body = await _read_bounded_bytes(response)
+        except ValueError:
+            raw_body = b""
         await response.aclose()
-        await breaker.record_success()
+        breaker.release_probe_nowait()
         try:
             err_json = json.loads(raw_body)
         except ValueError:
@@ -667,8 +770,14 @@ async def open_live_stream(
         line_buffer = ""
         failed = False
         cancelled = False
+        deadline = time.monotonic() + stream_deadline_s
         try:
             async for chunk in response.aiter_bytes():
+                if time.monotonic() > deadline:
+                    failed = True
+                    metrics.completed = False
+                    await breaker.record_failure()
+                    raise UpstreamError(504, "Upstream stream exceeded deadline")
                 if not chunk:
                     continue
                 # Yield raw bytes immediately before parsing telemetry metadata.

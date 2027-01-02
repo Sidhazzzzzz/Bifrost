@@ -617,14 +617,14 @@ def test_redact_json_strings_secret_keys_and_depth_cap() -> None:
     assert msg_count == 2
     assert "SECRET" in msg_tags
 
-    # Deeply nested JSON (100 levels) must not raise RecursionError.
+    # Deeply nested JSON (100 levels) must not raise RecursionError or leak values past depth 32.
     nested: dict[str, object] = {"leaf": "ok"}
     for _ in range(100):
         nested = {"a": nested}
     out_nested, nested_count, nested_tags = _redact_json_strings(nested)
     assert isinstance(out_nested, dict)
-    assert nested_count == 0
-    assert nested_tags == []
+    assert nested_count == 1
+    assert "SECRET" in nested_tags
 
 
 async def test_legacy_api_keys_role_migration_promotes_oldest_active(tmp_path: Path) -> None:

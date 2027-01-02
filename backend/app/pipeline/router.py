@@ -179,23 +179,55 @@ def latest_user_query_text(messages: Sequence[dict[str, Any]]) -> str:
     return f"user: {text}" if text else ""
 
 
+_TRIVIAL_PHRASES = frozenset(
+    {
+        "hi",
+        "hii",
+        "hiii",
+        "hello",
+        "hey",
+        "heya",
+        "yo",
+        "sup",
+        "thanks",
+        "thank you",
+        "thank u",
+        "thx",
+        "ty",
+        "cheers",
+        "ok",
+        "okay",
+        "k",
+        "kk",
+        "got it",
+        "understood",
+        "noted",
+        "cool",
+        "great",
+        "nice",
+        "awesome",
+        "bye",
+        "goodbye",
+        "see ya",
+        "see you",
+        "later",
+        "good morning",
+        "good afternoon",
+        "good evening",
+        "good night",
+    }
+)
+
+
 def is_trivial_prompt(messages: Sequence[dict[str, Any]] | None) -> bool:
-    """Return True for short non-technical greetings/acknowledgments (1-3 words)."""
+    """Return True strictly for greetings and simple acknowledgments."""
     if not messages:
         return False
     text = latest_user_text(messages)
     if not text or len(text) > TRIVIAL_PROMPT_MAX_CHARS:
         return False
-    words = _WORD_RE.findall(text.lower())
-    if len(words) > TRIVIAL_PROMPT_MAX_WORDS:
-        return False
-    if _FENCED_CODE_RE.search(text) or len(_CODE_HINT_RE.findall(text)) >= 1:
-        return False
-    if _CONSTRAINT_RE.search(text):
-        return False
-    if any(w in _REASONING_KEYWORDS for w in words):
-        return False
-    return True
+    normalized = " ".join(_WORD_RE.findall(text.lower()))
+    return normalized in _TRIVIAL_PHRASES
 
 
 def _clamp_prob(value: Any) -> float | None:

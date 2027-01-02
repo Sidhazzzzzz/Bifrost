@@ -10,7 +10,14 @@ from urllib.parse import urlparse
 import structlog
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictFloat,
+    StrictInt,
+    field_validator,
+)
 from starlette.background import BackgroundTask
 
 from app.pipeline.cache import (
@@ -24,15 +31,16 @@ from app.pipeline.guard import (
     check_daily_budget,
     check_rate_limit,
     extract_client_ip,
+    get_daily_key_spent_usd,
     reconcile_daily_budget,
     reserve_daily_budget,
 )
 from app.pipeline.pricing import (
     calculate_cost,
-    calculate_costs,
     count_messages_tokens,
     infer_provider,
     list_models,
+    match_registered_model,
 )
 from app.pipeline.redactor import redact_text
 from app.pipeline.router import ComplexityRouter, latest_user_query_text
@@ -91,11 +99,55 @@ def _extract_upstream_host(url: str) -> str:
     return host_fmt
 
 
+_ALLOWED_PROFILES = frozenset({"eco", "balanced", "quality", "aggressive"})
+_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:@/-]+$")
+
+
+def _safe_cost(model: str, input_tokens: int, output_tokens: int) -> float:
+    if match_registered_model(model) is None:
+        return 0.0
+    return calculate_cost(model, input_tokens, output_tokens)
+
+
+def _safe_costs(
+    baseline_model: str,
+    served_model: str,
+    tokens_in_orig: int,
+    tokens_in_sent: int,
+    tokens_out: int,
+) -> tuple[float, float]:
+    base = (
+        calculate_cost(baseline_model, tokens_in_orig, tokens_out)
+        if match_registered_model(baseline_model) is not None
+        else 0.0
+    )
+    actual = (
+        calculate_cost(served_model, tokens_in_sent, tokens_out)
+        if match_registered_model(served_model) is not None
+        else 0.0
+    )
+    return round(base, 8), round(actual, 8)
+
+
 class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
-    model: str
+    model: str = Field(min_length=1, max_length=128)
     messages: list[dict[str, Any]] = Field(min_length=1)
     stream: bool = False
+    temperature: StrictFloat | StrictInt | None = Field(default=None, ge=0.0, le=2.0)
+    top_p: StrictFloat | StrictInt | None = Field(default=None, ge=0.0, le=1.0)
+    n: StrictInt | None = Field(default=None, ge=1, le=16)
+    max_tokens: StrictInt | None = Field(default=None, ge=1)
+    max_completion_tokens: StrictInt | None = Field(default=None, ge=1)
+    presence_penalty: StrictFloat | StrictInt | None = Field(default=None, ge=-2.0, le=2.0)
+    frequency_penalty: StrictFloat | StrictInt | None = Field(default=None, ge=-2.0, le=2.0)
+
+    @field_validator("model")
+    @classmethod
+    def _validate_model(cls, value: str) -> str:
+        if not _MODEL_NAME_RE.fullmatch(value) or ".." in value.split("/"):
+            raise ValueError("Invalid model identifier")
+        return value
 
 
 def _headers(
@@ -122,12 +174,15 @@ def _headers(
 
 
 _SECRET_KEY_RE = re.compile(
-    r"(?i)(password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key|authorization)"
+    r"(?i)(?:^|[_-])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|"
+    r"private[_-]?key|authorization)$"
 )
 
 
 def _redact_json_strings(value: Any, *, _depth: int = 0) -> tuple[Any, int, list[str]]:
     if _depth >= 32:
+        if isinstance(value, (str, dict, list)) and value:
+            return "[REDACTED_DEPTH_LIMIT]", 1, ["SECRET"]
         return value, 0, []
     if isinstance(value, str):
         res = redact_text(value)
@@ -149,10 +204,20 @@ def _redact_json_strings(value: Any, *, _depth: int = 0) -> tuple[Any, int, list
                 and v
                 and not v.startswith("[REDACTED_")
             ):
-                out[k] = "[REDACTED_SECRET]"
-                total += 1
-                if "SECRET" not in tags:
-                    tags.append("SECRET")
+                red = redact_text(v)
+                if (
+                    red.count == 1
+                    and red.redacted_text.startswith("[REDACTED_")
+                    and red.redacted_text.endswith("]")
+                ):
+                    out[k] = red.redacted_text
+                    total += red.count
+                    tags.extend(t for t in red.tags if t not in tags)
+                else:
+                    out[k] = "[REDACTED_SECRET]"
+                    total += 1
+                    if "SECRET" not in tags:
+                        tags.append("SECRET")
             else:
                 new_v, cnt, v_tags = _redact_json_strings(v, _depth=_depth + 1)
                 out[k] = new_v
@@ -162,11 +227,28 @@ def _redact_json_strings(value: Any, *, _depth: int = 0) -> tuple[Any, int, list
     return value, 0, []
 
 
+def _redact_fn_args(args: str) -> tuple[str, int, list[str]]:
+    try:
+        parsed_args = json.loads(args)
+    except (ValueError, TypeError):
+        parsed_args = None
+    if isinstance(parsed_args, (dict, list)):
+        clean_args, arg_cnt, arg_tags = _redact_json_strings(parsed_args)
+        return json.dumps(clean_args), arg_cnt, arg_tags
+    res = redact_text(args)
+    return res.redacted_text, res.count, res.tags
+
+
 def _redact_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int, list[str]]:
     out: list[dict[str, Any]] = []
     total, tags = 0, []
     for raw in messages:
         msg, content = dict(raw), raw.get("content")
+        name = raw.get("name")
+        if isinstance(name, str) and name:
+            res = redact_text(name)
+            msg["name"], total = res.redacted_text, total + res.count
+            tags.extend(t for t in res.tags if t not in tags)
         if isinstance(content, str):
             res = redact_text(content)
             msg["content"], total = res.redacted_text, total + res.count
@@ -176,7 +258,7 @@ def _redact_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any
             for p in content:
                 if (
                     isinstance(p, dict)
-                    and p.get("type") == "text"
+                    and p.get("type") in {"text", "input_text"}
                     and isinstance(p.get("text"), str)
                 ):
                     res = redact_text(p["text"])
@@ -186,6 +268,12 @@ def _redact_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any
                 else:
                     parts.append(p)
             msg["content"] = parts
+        function_call = raw.get("function_call")
+        if isinstance(function_call, dict) and isinstance(function_call.get("arguments"), str):
+            clean_str, arg_cnt, arg_tags = _redact_fn_args(function_call["arguments"])
+            total += arg_cnt
+            tags.extend(t for t in arg_tags if t not in tags)
+            msg["function_call"] = {**function_call, "arguments": clean_str}
         tool_calls = raw.get("tool_calls")
         if isinstance(tool_calls, list):
             new_tcs = []
@@ -194,24 +282,12 @@ def _redact_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any
                     fn = tc["function"]
                     args = fn.get("arguments")
                     if isinstance(args, str):
-                        try:
-                            parsed_args = json.loads(args)
-                        except (ValueError, TypeError):
-                            parsed_args = None
-                        if isinstance(parsed_args, (dict, list)):
-                            clean_args, arg_cnt, arg_tags = _redact_json_strings(parsed_args)
-                            total += arg_cnt
-                            tags.extend(t for t in arg_tags if t not in tags)
-                            new_tcs.append(
-                                {**tc, "function": {**fn, "arguments": json.dumps(clean_args)}}
-                            )
-                        else:
-                            res = redact_text(args)
-                            total += res.count
-                            tags.extend(t for t in res.tags if t not in tags)
-                            new_tcs.append(
-                                {**tc, "function": {**fn, "arguments": res.redacted_text}}
-                            )
+                        clean_str, arg_cnt, arg_tags = _redact_fn_args(args)
+                        total += arg_cnt
+                        tags.extend(t for t in arg_tags if t not in tags)
+                        new_tcs.append(
+                            {**tc, "function": {**fn, "arguments": clean_str}}
+                        )
                         continue
                 new_tcs.append(tc)
             msg["tool_calls"] = new_tcs
@@ -285,7 +361,14 @@ async def _settle_budget(
     else:
         settled = cost_actual
     task = asyncio.create_task(
-        reconcile_daily_budget(ctx.get("redis"), ctx["tenant_id"], res_date, res_amount, settled)
+        reconcile_daily_budget(
+            ctx.get("redis"),
+            ctx["tenant_id"],
+            res_date,
+            res_amount,
+            settled,
+            key_id=ctx.get("key_id"),
+        )
     )
     _PENDING_SETTLE_TASKS.add(task)
     task.add_done_callback(_PENDING_SETTLE_TASKS.discard)
@@ -315,14 +398,14 @@ def _wrap_live_stream(
                 cost_actual = 0.0
             elif not metrics.completed:
                 cost_actual = (
-                    calculate_cost(
+                    _safe_cost(
                         metrics.model_served, metrics.input_tokens, metrics.output_tokens
                     )
                     if metrics.input_tokens > 0
                     else 0.0
                 )
             else:
-                _, cost_actual = calculate_costs(
+                _, cost_actual = _safe_costs(
                     ctx["model_requested"],
                     metrics.model_served,
                     ctx["tokens_in_orig"],
@@ -343,14 +426,17 @@ def _wrap_live_stream(
 async def _finalize_and_persist(
     ctx: dict[str, Any], *, provider: str, model_served: str, status_code: int,
     stream_completed: bool, tokens_in_sent: int, tokens_out: int, ttft_ms: float, total_ms: float,
-    finish_reasons: list[str], completion: dict[str, Any] | None = None, is_cache_hit: bool = False,
+    finish_reasons: list[str], completion: dict[str, Any] | None = None,
+    is_cache_hit: bool = False, cacheable: bool = True,
 ) -> None:
-    if status_code >= 400:
+    if status_code >= 400 or not stream_completed:
         cost_base, cost_actual = 0.0, 0.0
+        persisted_in_sent = ctx["tokens_in_orig"]
     else:
-        cost_base, cost_actual = calculate_costs(
+        cost_base, cost_actual = _safe_costs(
             ctx["model_requested"], model_served, ctx["tokens_in_orig"], tokens_in_sent, tokens_out
         )
+        persisted_in_sent = tokens_in_sent
         if is_cache_hit:
             cost_actual = 0.0
     await _settle_budget(
@@ -361,7 +447,7 @@ async def _finalize_and_persist(
     )
     cache: SemanticCache | None = ctx["cache"]
     if (
-        not is_cache_hit and not ctx["bypass"] and not ctx["is_anon_byok"]
+        cacheable and not is_cache_hit and not ctx["bypass"] and not ctx["is_anon_byok"]
         and not ctx["upstream_host"] and cache is not None
         and status_code == 200 and stream_completed and completion is not None
     ):
@@ -375,12 +461,13 @@ async def _finalize_and_persist(
     await persist_request_telemetry(
         ctx["session_factory"],
         TelemetryRecord(
-            trace_id=ctx["trace_id"], tenant_id=ctx["tenant_id"], provider=provider,
+            trace_id=ctx["trace_id"], tenant_id=ctx["tenant_id"], key_id=ctx.get("key_id"),
+            provider=provider,
             model_requested=ctx["model_requested"], model_served=model_served,
             cache_status=ctx["cache_status"], profile=ctx["profile"],
             escalated=bool(ctx.get("escalated", False)),
             similarity_score=ctx["similarity_score"], tokens_in_orig=ctx["tokens_in_orig"],
-            tokens_in_sent=tokens_in_sent, tokens_out=tokens_out, cost_baseline_usd=cost_base,
+            tokens_in_sent=persisted_in_sent, tokens_out=tokens_out, cost_baseline_usd=cost_base,
             cost_actual_usd=cost_actual, overhead_ms=ctx["overhead_ms"], ttft_ms=ttft_ms,
             total_ms=total_ms, redaction_count=ctx["redaction_count"],
             finish_reasons=finish_reasons, stage_timings=ctx["stage_timings"],
@@ -403,7 +490,8 @@ def _stream_bg(
             tokens_out=metrics.output_tokens, ttft_ms=metrics.ttft_ms,
             total_ms=(time.perf_counter() - req_start) * 1000,
             finish_reasons=metrics.finish_reasons,
-            completion=_stream_completion(ctx["trace_id"], metrics),
+            completion=_stream_completion(ctx["trace_id"], metrics) if metrics.cacheable else None,
+            cacheable=metrics.cacheable,
         )
     return BackgroundTask(_run)
 
@@ -431,25 +519,15 @@ async def chat_completions(
     if session_factory is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
     profile = (x_bifrost_profile or "balanced").strip().lower() or "balanced"
-    timings: dict[str, float] = {}
-
-    redis_client = getattr(request.app.state, "redis", None)
-    t0 = time.perf_counter()
-    client_ip = extract_client_ip(request)
-    async with session_factory() as session:
-        auth = await authenticate_api_key(
-            authorization, session=session, sandbox_mode=cfg.SANDBOX_MODE
+    if profile not in _ALLOWED_PROFILES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Invalid X-Bifrost-Profile '{profile}'. "
+                "Allowed: eco, balanced, quality, aggressive."
+            ),
         )
-        await check_rate_limit(redis_client, auth, client_ip=client_ip)
-        db_spent_usd, budget_snapshot_date = await check_daily_budget(session, auth)
-    timings["guard_ms"] = round((time.perf_counter() - t0) * 1000, 2)
-
-    t0 = time.perf_counter()
-    tokens_in_orig = await asyncio.to_thread(count_messages_tokens, body.messages, body.model)
-    redacted_messages, redaction_count, redaction_tags = await asyncio.to_thread(
-        _redact_messages, body.messages
-    )
-    timings["redact_ms"] = round((time.perf_counter() - t0) * 1000, 2)
+    timings: dict[str, float] = {}
 
     provider_key = x_provider_key.strip() if x_provider_key and x_provider_key.strip() else None
     if provider_key is not None and not _is_printable_ascii(provider_key):
@@ -472,6 +550,35 @@ async def chat_completions(
         raise HTTPException(
             status_code=400, detail="Missing X-Provider-Key header (sandbox mode is disabled)"
         )
+    if match_registered_model(body.model) is None and custom_upstream is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown or unsupported model: {body.model}",
+        )
+
+    redis_client = getattr(request.app.state, "redis", None)
+    t0 = time.perf_counter()
+    client_ip = extract_client_ip(request)
+    db_spent_usd, key_db_spent_usd, budget_snapshot_date = 0.0, 0.0, None
+    async with session_factory() as session:
+        auth = await authenticate_api_key(
+            authorization, session=session, sandbox_mode=cfg.SANDBOX_MODE
+        )
+        await check_rate_limit(redis_client, auth, client_ip=client_ip)
+        if mode == "live":
+            db_spent_usd, budget_snapshot_date = await check_daily_budget(session, auth)
+            if auth.key_id:
+                key_db_spent_usd = await get_daily_key_spent_usd(
+                    session, auth.tenant_id, auth.key_id, budget_snapshot_date
+                )
+    timings["guard_ms"] = round((time.perf_counter() - t0) * 1000, 2)
+
+    t0 = time.perf_counter()
+    tokens_in_orig = await asyncio.to_thread(count_messages_tokens, body.messages, body.model)
+    redacted_messages, redaction_count, redaction_tags = await asyncio.to_thread(
+        _redact_messages, body.messages
+    )
+    timings["redact_ms"] = round((time.perf_counter() - t0) * 1000, 2)
     is_anon_byok = auth.is_sandbox and mode == "live"
 
     stream_opts = getattr(body, "stream_options", None)
@@ -514,7 +621,8 @@ async def chat_completions(
         "redis": redis_client, "budget_reservation": None, "budget_settled": False,
         "accounting_date": budget_snapshot_date,
         "upstream_host": upstream_host, "is_anon_byok": is_anon_byok,
-        "trace_id": trace_id, "tenant_id": auth.tenant_id, "model_requested": body.model,
+        "trace_id": trace_id, "tenant_id": auth.tenant_id, "key_id": auth.key_id,
+        "model_requested": body.model,
         "cache_status": cache_status, "profile": profile, "similarity_score": similarity,
         "tokens_in_orig": tokens_in_orig, "redaction_count": redaction_count,
         "stage_timings": timings, "redacted_messages": redacted_messages,
@@ -528,7 +636,7 @@ async def chat_completions(
         ctx["overhead_ms"] = (time.perf_counter() - req_start) * 1000
         model_served = hit.model_served or body.model
         provider = "sandbox" if mode == "sandbox" else infer_provider(model_served)
-        cost_base, _ = calculate_costs(body.model, model_served, tokens_in_orig, 0, hit.tokens_out)
+        cost_base, _ = _safe_costs(body.model, model_served, tokens_in_orig, 0, hit.tokens_out)
         ctx["diff_payload"] = {
             "redaction_tags": redaction_tags, "tokens_orig": tokens_in_orig,
             "tokens_sent": 0, "ratio": 0.0,
@@ -575,11 +683,10 @@ async def chat_completions(
                     logger.warning("router_embed_failed", error=str(exc))
                     miss_vector = None
                 ctx["miss_vector"] = miss_vector
-        non_system_count = sum(1 for m in redacted_messages if m.get("role") != "system")
         decision = await router_engine.route(
             miss_vector, redacted_messages, model_requested=body.model,
             profile=profile, tools=router_tools, route_mode=x_bifrost_route,
-            token_count=tokens_in_orig if non_system_count == 1 else None,
+            token_count=None,
         )
         model_served = decision.model_served
         ctx["escalated"] = decision.escalated
@@ -610,25 +717,14 @@ async def chat_completions(
         if isinstance(max_out_raw, int) and max_out_raw > 0
         else DEFAULT_RESERVE_OUTPUT_TOKENS
     )
-    est_cost_usd = calculate_cost(model_served, comp.tokens_in_sent, est_out)
+    est_cost_usd = _safe_cost(model_served, comp.tokens_in_sent, est_out)
 
     if mode == "sandbox":
-        reservation = await reserve_daily_budget(
-            redis_client,
-            auth,
-            est_cost_usd,
-            db_spent_usd=db_spent_usd,
-            snapshot_date=budget_snapshot_date,
-            session_factory=session_factory,
-        )
-        ctx["budget_reservation"] = reservation
-        if reservation is not None:
-            ctx["accounting_date"] = reservation[0]
         t0 = time.perf_counter()
         if body.stream:
             m = StreamMetrics(model_served=model_served, input_tokens=comp.tokens_in_sent)
             delay_s = getattr(request.app.state, "sandbox_stream_delay_s", 0.015)
-            cb, ca = calculate_costs(
+            cb, ca = _safe_costs(
                 body.model, model_served, tokens_in_orig, comp.tokens_in_sent, 0
             )
             return StreamingResponse(
@@ -650,7 +746,7 @@ async def chat_completions(
         )
         timings["upstream_ms"] = round((time.perf_counter() - t0) * 1000, 2)
         total_ms = (time.perf_counter() - req_start) * 1000
-        cost_base, cost_actual = calculate_costs(
+        cost_base, cost_actual = _safe_costs(
             body.model, model_served, tokens_in_orig, in_tok, out_tok
         )
         background_tasks.add_task(
@@ -692,6 +788,7 @@ async def chat_completions(
             auth,
             est_cost_usd,
             db_spent_usd=db_spent_usd,
+            key_db_spent_usd=key_db_spent_usd,
             snapshot_date=budget_snapshot_date,
             session_factory=session_factory,
         )
@@ -730,7 +827,7 @@ async def chat_completions(
             raise
         stream_saved_usd = 0.0
         if status_code < 400:
-            cb, ca = calculate_costs(
+            cb, ca = _safe_costs(
                 body.model, model_served, tokens_in_orig, comp.tokens_in_sent, 0
             )
             stream_saved_usd = max(0.0, cb - ca)
@@ -772,7 +869,7 @@ async def chat_completions(
     ] or ["stop"]
     saved_usd = 0.0
     if status_code < 400:
-        cb, ca = calculate_costs(body.model, resp_model, tokens_in_orig, in_tok, out_tok)
+        cb, ca = _safe_costs(body.model, resp_model, tokens_in_orig, in_tok, out_tok)
         saved_usd = max(0.0, cb - ca)
     background_tasks.add_task(
         _finalize_and_persist, ctx, provider=provider, model_served=resp_model,
